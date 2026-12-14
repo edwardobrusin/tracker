@@ -1,136 +1,359 @@
-# ✈️ FlightPulse Matrix v5.0
+# ✈️ FlightPulse Matrix v5.0 — Documentación Técnica Completa del Repositorio
 
-**Self-Hosted, Zero-Cost Personal 50×10 N:M Google Flights Matrix Tracker with Multi-GL Competition (`MX, IT, DE`), RAM-Buffered Neon Sleep, 6-Shard Parallel Execution & External `cron-job.org` Triggering.**
+**FlightPulse Matrix v5.0** es un sistema self-hosted de costo cero (`$0/mes`) para monitorear precios reales de vuelos en Google Flights sobre una matriz de hasta **50 destinos activos × 10 combinaciones de fechas = 500 `date_slots` activos**. Soporta corredores multi-aeropuerto (`N orígenes × M destinos`), competencia multi-mercado (`gl_pool`: `MX, IT, DE` por defecto), extracción dual-tab (`Más baratos` vs. `Mejores`), ejecución en **6 shards paralelos** en GitHub Actions con **buffer en RAM** (para que Neon Serverless PostgreSQL pueda suspenderse durante el scraping) y alertas HTML compactas consolidadas por Telegram.
 
----
-
-## 🎯 Project Scope & Ideal Objectives
-
-FlightPulse Matrix v5.0 is a personal, self-hosted flight price monitoring system designed to track multi-airport travel corridors (`N origins × M destinations`, e.g., `MEX, NLU ➔ MXP, CDG, AMS, MAD, FRA`) across up to **50 active destinations × 10 date combinations = 500 active `date_slots`** using real Google Flights data (zero simulated prices).
-
-### Core Scope
-- **N:M Multi-Airport Corridors & Protobuf `?tfs=` Encoding (`src/tfs_builder.py`):** Generates deterministic Google Flights search URLs supporting multiple origin/destination airports, metro code expansion (e.g., `TYO → NRT, HND`), trip types, max stops, allowed airlines, carry-on baggage, and departure/arrival hour windows.
-- **Multi-GL Market Competition in RAM (`src/scraper.py`):** Competes each `date_slot` across its configured `gl_pool` (default `MX, IT, DE`) while reusing a single pooled Patchright Chrome instance, keeping only the lowest `effective_price = cheapest_price or best_price` (ties favor pool order, e.g., `MX` for MXN) and storing `winning_gl`, `last_winning_gl`, and `all_time_low_gl`.
-- **330-Day Advance Schedule Intelligence (`src/config.py`, `src/db.py`):** Automatically detects whether each `date_slot` is inside Google Flights' active booking window (`<= 330 days`) or waiting for airline schedule release (`FUTURE_RELEASE`), avoiding wasted scrapes on unreleased dates.
-- **Direct Cheapest + Best Dual-Tab Extraction (`src/scraper.py`, `src/ds1_parser.py`):** Direct landing on `tfu=EgoIABAAGAAgAigB` (`loaders == 0` settle + `route.abort()` + `HEADLESS_MODE=False`) capturing both **Cheapest (`Más baratos`)** and **Best (`Mejores`)** in one navigation.
-- **RAM Buffer & Neon Serverless Sleep (`src/db.py`, `src/runner.py`):** Strict 3-phase execution — Phase 1 reads due slots + baselines under PostgreSQL advisory lock (`742918341`) and calls `close_db_connection()` (`[NEON_SLEEP]`); Phase 2 runs 100% in RAM with zero DB connections; Phase 3 reconnects once to batch-flush `price_snapshots`, `date_slots`, and `alert_logs`.
-- **6-Shard Parallel Matrix & `cron-job.org` (`src/runner.py`, `.github/workflows/flight_tracker.yml`):** External hourly trigger via `cron-job.org` (`workflow_dispatch`, default `60` min cadence with `5` min due grace) fans out deterministically across `6` parallel GitHub Actions shards (`assign_destinations_to_shard`).
-- **Zero-Cost Network Priority & Secret-Safe Logging (`src/config.py`, `src/runner.py`):** Routes strictly in order **Nivel 1: Cloudflare WARP (`SOCKS5_PROXY`) ➔ Nivel 2: Direct (`None`) ➔ Nivel 3: `PROXY_LIST` (Webshare)** with interleaved multi-account rotation, per-account circuit breaker (`402`/`407`/3x tunnel failures), and strict proxy/credential redaction (`redact_proxy_for_log`) in all logs.
-- **High-Signal Compact HTML Alerts (`src/alerts.py`):** Evaluates strictly **Meta** (`TARGET_BREACH`, initial breach, re-cross, or >=3% extra drop) and **Bajo Histórico** (`ALL_TIME_LOW`, >=2% drop vs DB reference) without cooldown delays, excludes `FUTURE_RELEASE` (>330d) slots, and renders clean `[Reservar]` links dynamically pointing to `gl=winning_gl`.
-- **Executive Control Center (`app.py`):** Password-protected Streamlit dashboard with `POS` traceability, dynamic `winning_gl` booking links, Multi-GL `gl_pool` multiselect, Plotly multi-date & dual-tab evolution charts, live on-demand scanner, proxy diagnostics, and Telegram alert tester.
-
-### Ideal Objectives
-1. **$0/Month Sustainable Infrastructure:** Operate 24/7 on free-tier infrastructure (GitHub Actions + Neon Serverless PostgreSQL + Telegram Bot API + Streamlit) without exhausting free proxy bandwidth quotas or CI limits before the end of each billing cycle.
-2. **Anti-Ban & Proxy Resilience:** Distribute scraping load safely across available network paths (proxies, Cloudflare WARP, or direct/lightweight HTTP SSR) while keeping per-slot data transfer minimal and avoiding Google rate-limits/CAPTCHAs.
-3. **High-Signal, Low-Noise Telegram Alerts:** Deliver ultra-concise, scannable Telegram notifications strictly for high-value events (Target Price & Historical Low), with direct booking links and zero visual clutter.
-4. **Full Matrix Utilization:** Support filling the full **20×10 (200 slots)** capacity with predictable, sustainable check frequencies.
+> **Propósito de este README:** Servir como mapa técnico autocontenido para que cualquier persona o agente de IA sin contexto previo entienda la arquitectura, esquema de base de datos, contratos entre módulos, reglas de negocio, invariantes críticas, flujos CI/CD y comandos operativos de todo el repositorio.
 
 ---
 
-## 🏛️ Core Architecture (Matrix 50×10 / 6-Shard Engine)
+## 🧭 Tabla de Contenidos
 
-```
-┌──────────────────────────────────────────────────────────────────────────────┐
-│                     STREAMLIT CONTROL CENTER (app.py)                        │
-│  • Tab 1: 10-Date Matrix Comparison (POS + winning_gl link) & Plotly Charts  │
-│  • Tab 2: N:M Corridor Builder, Multi-GL Pool (MX,IT,DE) & Matrix Generator  │
-│  • Tab 3: Live Multi-GL Scanner, Scraper Health, Logs & Telegram Tester      │
-└──────────────────────────────────────┬───────────────────────────────────────┘
-                                       │
-                                       ▼
-┌──────────────────────────────────────────────────────────────────────────────┐
-│                NEON SERVERLESS POSTGRESQL (src/db.py, psycopg v3)            │
-│   destinations (≤50) ──► date_slots (≤500) ──► price_snapshots & alert_logs  │
-│   • Advisory-locked init_db() + Phase 1 read / Phase 3 batch flush           │
-└──────────────────────────────────────┬───────────────────────────────────────┘
-                                       │
-                                       ▼
-┌──────────────────────────────────────────────────────────────────────────────┐
-│         6-SHARD RAM-BUFFERED DISPATCHER (cron-job.org ➔ src/runner.py)       │
-│  • workflow_dispatch fans out 6 shards (assign_destinations_to_shard)        │
-│  • Phase 1: Single read + close_db_connection() ([NEON_SLEEP])               │
-│  • Phase 2: 100% RAM scraping via WARP ➔ Direct ➔ Webshare (0 DB calls)      │
-│  • Phase 3: Atomic batch flush + Consolidated Telegram digests               │
-└──────────────────────────────────────┬───────────────────────────────────────┘
-                                       │
-                                       ▼
-┌──────────────────────────────────────────────────────────────────────────────┐
-│           MULTI-GL DIRECT EXTRACTION ENGINE (src/scraper.py)                 │
-│  • Competes gl_pool (MX, IT, DE) on pooled Patchright Chrome (HEADLESS=False)│
-│  • Direct tfu=EgoIABAAGAAgAigB + 3 visual loaders == 0 + route.abort()       │
-│  • Keeps lowest effective_price (ties favor pool order) + winning_gl         │
-└──────────────────────────────────────────────────────────────────────────────┘
-```
+1. [Resumen del Sistema y Capacidades](#1-resumen-del-sistema-y-capacidades)
+2. [Estructura Completa del Repositorio](#2-estructura-completa-del-repositorio)
+3. [Arquitectura General y Flujo de Ejecución en 3 Fases](#3-arquitectura-general-y-flujo-de-ejecución-en-3-fases)
+4. [Modelo de Datos en Neon PostgreSQL (`src/db.py`)](#4-modelo-de-datos-en-neon-postgresql-srcdbpy)
+5. [Guía Detallada por Módulo](#5-guía-detallada-por-módulo)
+6. [Automatización en GitHub Actions (`.github/workflows/flight_tracker.yml`)](#6-automatización-en-github-actions-githubworkflowsflight_trackeryml)
+7. [Variables de Entorno y Configuración](#7-variables-de-entorno-y-configuración)
+8. [Instalación, Uso Local y Verificación](#8-instalación-uso-local-y-verificación)
+9. [Invariantes y Reglas Críticas para Modificaciones](#9-invariantes-y-reglas-críticas-para-modificaciones)
 
 ---
 
-## 📂 Repository Structure
+## 1. Resumen del Sistema y Capacidades
+
+- **Corredores `N:M` y Protobuf `?tfs=` (`src/tfs_builder.py`):** Genera URLs deterministas de Google Flights para múltiples aeropuertos de origen y destino (p. ej. `MEX, NLU ➔ NRT, HND`), con expansión automática de códigos metropolitanos (`METRO_IATA_EXPANSION_MAP`, p. ej. `TYO ➔ NRT, HND`), tipo de viaje, cabina, pasajeros, escalas máximas, aerolíneas permitidas, equipaje de mano y ventanas horarias de salida/llegada.
+- **Competencia Multi-GL en RAM (`src/scraper.py`):** Cada `date_slot` compite a través de su `gl_pool` (por defecto `MX, IT, DE`) reutilizando una sola sesión de Chrome con Patchright. Conserva únicamente la oferta con menor `effective_price = cheapest_tab_price or best_tab_price` (los empates respetan el orden del pool, favoreciendo `MX` primero) y persiste `winning_gl`, `last_winning_gl` y `all_time_low_gl`.
+- **Extracción Directa Dual-Tab (`src/scraper.py`, `src/ds1_parser.py`):** Navega directamente a la vista `Más baratos` (`tfu=EgoIABAAGAAgAigB`), espera determinísticamente a que los 3 indicadores visuales de carga lleguen a `0` (+ lectura confirmatoria a los `500 ms`), bloquea recursos pesados (`image`, `media`, `font`) y telemetría, y consolida ofertas entre DOM seccionado (`Top` = Mejores, `Other` = Más baratos), RPC XHR `GetShoppingResults` y JSON SSR `AF_initDataCallback(ds:1)`. Incluye fallback HTTP SSR con `curl_cffi`, `primp` y `fast-flights`.
+- **Inteligencia de Ventana de 330 Días (`src/config.py`, `src/db.py`):** Evalúa `max(outbound_date, return_date)` respecto a `GOOGLE_FLIGHTS_MAX_ADVANCE_DAYS` (`330` días). Las fechas futuras quedan en estado `FUTURE_RELEASE` (no se scrapean ni generan alertas hasta entrar en ventana activa).
+- **Patrón RAM-Buffer + `[NEON_SLEEP]` (`src/runner.py`, `src/db.py`):**
+  - **Fase 1:** Lee slots vencidos + baselines históricos bajo advisory lock y cierra la conexión DB (`close_db_connection()`).
+  - **Fase 2:** Scrapea 100% en RAM (0 consultas SQL; permite que Neon compute duerma).
+  - **Fase 3:** Reconecta una sola vez, hace flush atómico de `price_snapshots` y `date_slots`, evalúa triggers y envía digests de Telegram.
+- **Red de 3 Niveles con Redacción de Secretos (`src/config.py`, `src/runner.py`):** Prioridad estricta **Nivel 1: Cloudflare WARP (`SOCKS5_PROXY`) ➔ Nivel 2: Directo (`None`) ➔ Nivel 3: `PROXY_LIST` (Webshare intercalado por cuenta)**, con `ProxyCircuitBreaker` y sanitización obligatoria de credenciales/IPs en logs (`redact_proxy_for_log`, `sanitize_log_text`).
+- **Alertas Telegram de Alta Señal (`src/alerts.py`):** Evalúa únicamente **Meta** (`TARGET_BREACH`) y **Bajo Histórico** (`ALL_TIME_LOW`, caída `>= 2%`) sin cooldowns artificiales, enviando **1 mensaje HTML compacto por destino** con enlaces `[Reservar]` apuntando al `winning_gl`.
+- **Control Center (`app.py`):** Interfaz Streamlit protegida por contraseña (`APP_PASSWORD`) con 3 pestañas: matriz comparativa y gráficos Plotly, constructor de destinos/fechas (Calendario, Pegar fechas, Generador automático, Pegar URLs) y escáner en vivo/diagnóstico de proxies/probador de Telegram.
+
+> **Nota sobre versiones en código:** `src/__init__.py` mantiene `__version__ = "4.0.0"`, mientras que el resto del sistema (`config.py`, `db.py`, `runner.py`, `alerts.py`, `app.py`, `.github/workflows/flight_tracker.yml`) corresponde a la arquitectura **v5.0** (matriz `50×10`, `6` shards, `gl_pool`, buffer en RAM).
+
+---
+
+## 2. Estructura Completa del Repositorio
 
 ```text
 .
 ├── .github/
 │   └── workflows/
-│       └── flight_tracker.yml         # 6-shard GitHub Actions scanner (cron-job.org dispatch, Xvfb + WARP)
+│       └── flight_tracker.yml          # Workflow de 6 shards en GitHub Actions (workflow_dispatch + Xvfb + WARP)
 ├── .streamlit/
-│   └── config.toml                    # Executive dark-mode theme configuration
+│   └── config.toml                     # Tema oscuro ejecutivo y configuración del servidor Streamlit
+├── scripts/
+│   ├── benchmark_http_vs_browser.py    # Benchmark A/B empírico solo-lectura: Patchright Browser vs HTTP curl_cffi ds:1
+│   └── simulate_alert_triggers.py      # Auditoría de BD y simulación lossless con rollback de triggers de alerta
+├── skills/                             # Skills locales de diseño UI/UX para asistentes de IA (no usados en runtime)
+│   ├── emil-desing-eng/
+│   ├── frontend-design/
+│   ├── taste-skill/
+│   ├── ui-styling/
+│   └── ui-ux-pro-max/
 ├── src/
-│   ├── __init__.py
-│   ├── config.py                      # Env/Secrets loader, 330d window check, proxy pool & tunnel verifier
-│   ├── db.py                          # Neon PostgreSQL schema, persistent connection & CRUD/analytics layer
-│   ├── tfs_builder.py                 # Pure-Python Protobuf ?tfs= encoder, decoder & 10-date matrix generator
-│   ├── ds1_parser.py                  # AF_initDataCallback(ds:1), RPC & ARIA/DOM card parser
-│   ├── scraper.py                     # Pooled Patchright browser + curl_cffi / primp / fast-flights fallback
-│   ├── alerts.py                      # Consolidated per-destination Telegram digest engine
-│   └── runner.py                      # Sharded anti-ban queue dispatcher CLI
+│   ├── __init__.py                     # Metadatos del paquete
+│   ├── config.py                       # Carga de env/secrets, constantes, ventana 330d, pool de proxies y redacción
+│   ├── db.py                           # Esquema Neon PostgreSQL, pool thread-local, caché 30s, sharding y batch flush
+│   ├── tfs_builder.py                  # Codificador/decodificador Protobuf ?tfs= N:M, FilterProfile y generador de matriz
+│   ├── ds1_parser.py                   # Parser ds:1 SSR, RPC GetShoppingResults, tarjetas DOM/ARIA y escudo de divisa
+│   ├── scraper.py                      # Sesión Patchright pooled, espera determinística, fallbacks HTTP y Multi-GL
+│   ├── alerts.py                       # Evaluador TARGET_BREACH / ALL_TIME_LOW y formateador HTML consolidado Telegram
+│   └── runner.py                       # CLI y orquestador de 3 fases en RAM con ProxyCircuitBreaker y señales
 ├── tests/
-│   └── test_dashboard_performance.py  # Functional, regression & millisecond DB/UI benchmark suite
-├── app.py                             # Streamlit Executive Control Center
-├── requirements.txt
-├── .env.example
-└── README.md
+│   └── test_dashboard_performance.py   # Suite de 31 pruebas funcionales, regresión y benchmarks DB/UI/Scraper
+├── tmp/                                # Artefactos temporales locales (ignorado por Git; ej. benchmark_ab.csv)
+├── scratch/                            # Notas/archivos temporales locales (ignorado por Git)
+├── app.py                              # Aplicación web Streamlit (Executive Control Center)
+├── requirements.txt                    # Dependencias Python de producción y testing
+├── .env.example                        # Plantilla documentada de variables de entorno
+├── .gitignore                          # Exclusiones (.env, __pycache__, .venv, *.log, tmp/, scratch/)
+└── README.md                           # Este documento
 ```
 
 ---
 
-## 🚀 Zero-Cost Setup & Deployment Guide ($0/month)
+## 3. Arquitectura General y Flujo de Ejecución en 3 Fases
 
-### 1. Create a Free Neon Serverless PostgreSQL Database
-1. Sign up at [Neon.tech](https://neon.tech) (Free Tier).
-2. Copy your connection string (`postgresql://user:pass@ep-....aws.neon.tech/neondb?sslmode=require`).
-3. Put it in `.env` as `DATABASE_URL`. Tables and indexes are auto-created on first run (`init_db()`).
+```text
+┌──────────────────────────────────────────────────────────────────────────────┐
+│                     STREAMLIT CONTROL CENTER (app.py)                        │
+│  • Auth gate (APP_PASSWORD) + Top Metrics Ribbon (1 consulta CTE cacheada)   │
+│  • Tab 1: Matriz de Precios (POS, link dinámico, barras y líneas Plotly)     │
+│  • Tab 2: Destinos y Fechas (CRUD N:M, gl_pool, Calendario/Auto/URLs)        │
+│  • Tab 3: Escáner en Vivo, Probador Telegram, Salud Scraper y Red/Proxies    │
+└──────────────────────────────────────┬───────────────────────────────────────┘
+                                       │
+                                       ▼
+┌──────────────────────────────────────────────────────────────────────────────┐
+│               NEON SERVERLESS POSTGRESQL (src/db.py, psycopg v3)             │
+│  destinations (≤50) ──► date_slots (≤500) ──► price_snapshots & alert_logs   │
+│  • Conexión thread-local persistente + caché de lectura 30s + retry Neon     │
+└──────────────────────────────────────┬───────────────────────────────────────┘
+                                       │
+                                       ▼
+┌──────────────────────────────────────────────────────────────────────────────┐
+│       DISPATCHER SHARDED EN 3 FASES (cron-job.org ➔ GHA ➔ src/runner.py)     │
+│                                                                              │
+│  FASE 1 — Lectura única (~1s):                                               │
+│    init_db() [advisory lock 742918341] ➔ fetch_shard_due_work_package()      │
+│    ➔ close_db_connection()  [NEON_SLEEP: 0 conexiones durante el scraping]   │
+│                                                                              │
+│  FASE 2 — Scraping 100% en RAM (0 llamadas SQL):                             │
+│    Por cada destino del shard y cada date_slot en ventana (≤330d):           │
+│    scrape_date_slot_multi_gl() sobre gl_pool (MX, IT, DE)                    │
+│    Red: Tier 1 WARP ➔ Tier 2 Direct ➔ Tier 3 Proxy Pool + Circuit Breaker    │
+│    Captura SIGTERM/SIGINT (_GracefulShutdown) para no perder el buffer RAM   │
+│                                                                              │
+│  FASE 3 — Flush atómico + Alertas (~2s):                                     │
+│    flush_shard_results_batch() ➔ evaluate_slot_alert_triggers()              │
+│    ➔ format_consolidated_destination_digest() ➔ send_telegram_message()      │
+│    ➔ record_alerts_batch() ➔ close_db_connection()                           │
+└──────────────────────────────────────────────────────────────────────────────┘
+```
 
-### 2. Create Your Telegram Alert Bot
-1. Message `@BotFather` on Telegram and run `/newbot` to obtain `TELEGRAM_BOT_TOKEN`.
-2. Start a conversation with your new bot and get your numeric `TELEGRAM_CHAT_ID` (via `@userinfobot` or `https://api.telegram.org/bot<TOKEN>/getUpdates`).
+### Cómo funciona el Sharding (`assign_destinations_to_shard`)
+- Los destinos activos se ordenan determinísticamente por `(-active_slot_count, destination_id)` y se asignan mediante **greedy bin-packing** (`partition_destinations_into_shards`) al shard con menor carga acumulada de slots activos en ventana (desempate por menor `shard_index`).
+- Esto garantiza que los `total_shards` (por defecto `6` en GitHub Actions) procesen subconjuntos **100% disjuntos** de destinos y nunca compitan por el mismo destino ni dupliquen alertas de Telegram.
+- Criterio de slot vencido (`due`): `is_active = TRUE` (slot y destino), `outbound_date` entre `CURRENT_DATE` y `CURRENT_DATE + 330 days`, `return_date` (si existe) `<= CURRENT_DATE + 330 days`, y `last_checked_at IS NULL` o `last_checked_at <= NOW() - ((check_interval_minutes - DUE_GRACE_MINUTES) * 1 minute)` (por defecto `60 - 5 = 55 min`).
 
-### 3. Configure GitHub Actions Secrets
-In your GitHub repository, navigate to **Settings → Secrets and variables → Actions** and add:
-- `DATABASE_URL`: Your Neon PostgreSQL connection string
-- `TELEGRAM_BOT_TOKEN`: Your Telegram Bot token
-- `TELEGRAM_CHAT_ID`: Your Telegram Chat ID
-- `PROXY_LIST` *(Optional)*: Comma-separated list of SOCKS5/HTTP proxies (`http://user:pass@ip:port` or `ip:port:user:pass`)
+---
 
-> Note: `.github/workflows/flight_tracker.yml` also starts a local Cloudflare WARP daemon (`SOCKS5_PROXY=socks5://127.0.0.1:40000`) with automatic direct fallback.
+## 4. Modelo de Datos en Neon PostgreSQL (`src/db.py`)
 
-### 4. Local Setup & Verification
+El esquema consta de **4 tablas** auto-creadas y migradas de forma idempotente en `init_db()` bajo el advisory lock transaccional `pg_advisory_xact_lock(742918341)`:
+
+### 1. `destinations`
+Representa un corredor aéreo monitoreado (`N:M`) y su perfil de búsqueda.
+- **Columnas principales:**
+  - `id SERIAL PRIMARY KEY`, `name TEXT NOT NULL` (índice único case-insensitive `idx_destinations_unique_name` sobre `LOWER(TRIM(name))`).
+  - `origin VARCHAR(64)`, `destination VARCHAR(64)` (cadenas CSV canónicas, ej. `'MEX,NLU'`).
+  - `origin_airports TEXT[]`, `destination_airports TEXT[]` (arreglos normalizados de IATAs).
+  - `trip_type VARCHAR(20)` (`'round-trip'` o `'one-way'`), `currency VARCHAR(10)` (`'MXN'`), `gl VARCHAR(10)` (`'MX'`), `gl_pool VARCHAR(64)` (`'MX,IT,DE'`), `hl VARCHAR(10)` (`'es'`).
+  - `target_price NUMERIC(12, 2) NOT NULL`, `check_interval_minutes INTEGER DEFAULT 60`.
+  - `filter_config JSONB DEFAULT '{}'` (serialización de `FilterProfile`).
+  - `is_active BOOLEAN DEFAULT TRUE`, `created_at TIMESTAMPTZ DEFAULT NOW()`.
+- **Nota de actualización:** `update_destination()` actualiza el perfil y regenera automáticamente `google_flights_url` de todos sus `date_slots` hijos en un único `executemany`.
+
+### 2. `date_slots`
+Representa cada combinación de fechas bajo un destino (hasta `10` activos por destino y `500` globales).
+- **Columnas principales:**
+  - `id SERIAL PRIMARY KEY`, `destination_id INTEGER REFERENCES destinations(id) ON DELETE CASCADE`.
+  - `label TEXT`, `outbound_date VARCHAR(15) NOT NULL` (`YYYY-MM-DD`), `return_date VARCHAR(15)`, `google_flights_url TEXT NOT NULL`, `is_active BOOLEAN DEFAULT TRUE`.
+  - Estado de ejecución y alertas: `last_checked_at`, `last_alerted_at`, `last_alerted_price`.
+  - Caché de última cotización: `latest_cheapest_price`, `latest_best_price`, `latest_airline`, `latest_stops`, `latest_duration`, `latest_origin_airport`, `latest_destination_airport`, `latest_best_origin_airport`, `latest_best_destination_airport`, `latest_is_self_transfer`.
+  - Trazabilidad Multi-GL e histórico: `last_winning_gl VARCHAR(8) DEFAULT 'MX'`, `all_time_low_price NUMERIC(12, 2)`, `all_time_low_gl VARCHAR(8)`.
+- **Índice de cola:** `idx_date_slots_due_queue (is_active, last_checked_at ASC NULLS FIRST)`.
+
+### 3. `price_snapshots`
+Serie temporal histórica de cada escaneo exitoso.
+- **Columnas principales:**
+  - `id SERIAL PRIMARY KEY`, `date_slot_id -> date_slots(id) ON DELETE CASCADE`, `destination_id -> destinations(id) ON DELETE CASCADE`, `scraped_at TIMESTAMPTZ DEFAULT NOW()`.
+  - Datos de pestaña Más baratos: `cheapest_tab_price NOT NULL`, `cheapest_airline`, `cheapest_stops`, `cheapest_duration`, `cheapest_dep_arr`, `origin_airport`, `destination_airport`.
+  - Datos de pestaña Mejores: `best_tab_price`, `best_airline`, `best_stops`, `best_duration`, `best_origin_airport`, `best_destination_airport`.
+  - Metadatos: `is_self_transfer`, `winning_gl VARCHAR(8) DEFAULT 'MX'`, `extraction_source VARCHAR(30)`, `raw_top_offers JSONB` (top 3 ofertas en dict).
+- **Idempotencia en Fase 3:** `flush_shard_results_batch()` inserta usando `WHERE NOT EXISTS (... date_slot_id AND scraped_at)` para evitar duplicados ante reintentos de conexión a Neon (`_execute_with_neon_retry`, hasta 4 intentos con backoff `2s, 4s, 8s`).
+
+### 4. `alert_logs`
+Bitácora de alertas despachadas a Telegram.
+- **Columnas principales:** `id`, `destination_id` (`ON DELETE CASCADE`), `date_slot_id` (`ON DELETE SET NULL`), `sent_at`, `trigger_type` (`'TARGET_BREACH'`, `'ALL_TIME_LOW'`, `'TARGET_BREACH+ALL_TIME_LOW'`), `cheapest_price`, `best_price`, `message_preview`.
+
+### Optimizaciones de Acceso a Datos
+- `_ReusableConnectionContext`: mantiene una conexión `psycopg` thread-local reutilizable (`_IDLE_RECONNECT_SECONDS = 45.0` con keepalive `SELECT 1;`).
+- `_READ_CACHE`: caché en memoria de `30.0s` para `list_destinations`, `list_date_slots`, `get_snapshots_for_destination`, `get_recent_alert_logs` y `get_dashboard_summary`. Se invalida automáticamente (`clear_db_cache()`) en toda escritura.
+
+---
+
+## 5. Guía Detallada por Módulo
+
+### `src/config.py`
+- **Resolución de configuración (`_get_setting`):** Lee primero `os.getenv(key)` (cargado con `python-dotenv` o parser fallback de `.env`) y luego `st.secrets` si `streamlit` está importado.
+- **Ventana de 330 días (`get_flight_window_status`):**
+  - Toma `effective_d = max(out_d, ret_d)` si hay fecha de regreso.
+  - Retorna `status`:
+    - `EXPIRED`: `outbound_date < today`
+    - `FUTURE_RELEASE`: `(effective_d - today).days > 330` (calcula `release_date` y `days_until_release`)
+    - `ACTIVE_WINDOW`: dentro de `0..330` días (`is_searchable=True`)
+    - `UNKNOWN`: fecha faltante o inválida
+- **Pool y verificación de proxies (`get_proxy_pool`, `verify_proxy_tunnel`):**
+  - Orden: `[SOCKS5_PROXY (si alcanzable), None (directo), ...PROXY_LIST intercalado]`.
+  - `parse_proxy_list_raw()` acepta `http(s)://...`, `socks5://...`, `ip:port:user:pass` o `ip:port` separados por coma o salto de línea.
+  - `interleave_proxies_by_account()` agrupa por usuario (`get_proxy_account`) e intercala round-robin (`A_0, B_0, A_1, B_1...`) con rotación inicial aleatoria por ejecución.
+  - `verify_proxy_tunnel()` cachea por `300s` un handshake TCP/HTTP `CONNECT www.google.com:443` detectando bloqueos FortiGate 403, HTTP 402 (cuota) o HTTP 407 (auth).
+  - **Seguridad en logs:** `redact_proxy_for_log()`, `redact_account_for_log()` y `sanitize_log_text()` enmascaran cualquier usuario, contraseña, IP o puerto antes de imprimir logs o mostrar errores en UI.
+
+### `src/tfs_builder.py`
+- **Constantes:** `BEST_TFU = "EgQIABABIgA"`, `CHEAPEST_TFU = "EgoIABAAGAAgAigB"`.
+- **Expansión Metropolitana (`METRO_IATA_EXPANSION_MAP`):** Expande códigos de ciudad a aeropuertos físicos (ej. `TYO ➔ NRT, HND`, `LON ➔ LHR, LGW, STN, LTN, LCY`, `NYC ➔ JFK, EWR, LGA`, `PAR ➔ CDG, ORY`, `ROM`, `MIL`, `CHI`, `WAS`, `BUE`, `SAO`, `RIO`, `SEL`, `YTO`, `BJS`, `OSA`), limitado a `max_airports=7`.
+- **Codificación Protobuf (`encode_tfs_protobuf`):**
+  - Raíz: campo `1=28` (versión), campo `2=2` (vista de resultados), campo `3` repetido por tramo (`FlightSlice`), campo `8=1` repetido `adults` veces, campo `9` cabina (`1=economy..4=first`), campo `14` equipaje de mano, campo `16` bitmask de todos los resultados, campo `19` tipo de viaje (`1=round-trip, 2=one-way`).
+  - `FlightSlice`: campo `2` fecha `YYYY-MM-DD`, campo `5` `max_stops`, campo `6` aerolíneas repetidas, campos `8..11` ventanas horarias, campos `13` (origen) y `14` (destino) repetidos como mensajes Airport (`field 1=1, field 2=IATA`).
+- **Utilidades clave:**
+  - `decode_tfs_parameter()`: decodifica `?tfs=` para extraer orígenes, destinos, fechas, `trip_type`, `max_stops` y `airlines`.
+  - `normalize_google_flights_url()`: limpia markdown/corchetes y fija `curr`, `gl`, `hl`.
+  - `normalize_flights_url()`: actualiza `tfu` (default `CHEAPEST_TFU`), `gl` opcional y asegura `curr` no vacío sin alterar `?tfs=` ni `hl`.
+  - `parse_pasted_urls()` (Modo A), `generate_date_matrix()` (Modo B con muestreo uniforme a lo largo de la ventana `[start_date, end_date]`), `build_google_flights_url()` (con parámetro opcional `tfu`, p. ej. `CHEAPEST_TFU`) y `parse_bulk_date_lines()` (normalización, limpieza de copy-paste y validación estricta `dd/mm/aaaa - dd/mm/aaaa` / `dd/mm/aaaa` con ventana de 330 días y deduplicación).
+
+### `src/ds1_parser.py`
+- **Modelos:** `FlightOffer` (`price`, `airline`, `stops`, `duration`, `dep_arr`, `origin_airport`, `destination_airport`, `is_self_transfer`, `tab_source`) y `DualTabExtraction`.
+- **Layer 1 (`ds:1` & RPC):**
+  - `extract_ds1_json_from_html()`: encuentra `AF_initDataCallback({key: 'ds:1', data: [...]})` con conteo balanceado de corchetes respetando strings escapados.
+  - `parse_ds1_data_array()`: lee `data[2][0]` (`best`) y `data[3][0]` (`cheapest`), con recorrido recursivo de respaldo (`depth <= 7`).
+  - `parse_shopping_rpc_response()`: parsea líneas `wrb.fr` de respuestas streaming `batchexecute` / `GetShoppingResults`.
+- **Layer 2 (DOM / ARIA):**
+  - `parse_flight_card_text()` + `parse_price_number()` + `extract_route_iatas_from_card()`: exige duración y rango horario válidos, rechaza tarjetas promocionales/genéricas o años sueltos (`1900..2100`), extrae IATAs desde texto con guion (`NLU–NRT`), líneas sueltas de 3 letras o nombres de aeropuertos (`AIRPORT_NAME_FALLBACK_KEYWORDS`).
+  - `detect_self_transfer()`: busca `SELF_TRANSFER_KEYWORDS` en español e inglés.
+- **Escudo de Divisa:** `_extract_token_currency()` decodifica el token de reserva en `entry[1][1]` y `detect_foreign_currency_in_text()` detecta marcadores como `€`, `EUR`, `US$`, `USD`, `£`, `GBP`, `CAD`, `COP`, `MXN` para descartar ofertas cuya moneda no coincide con `expected_currency`.
+
+### `src/scraper.py`
+- **`PooledPatchrightSession`:**
+  - Lanza `patchright` (`channel="chrome"`, `HEADLESS_MODE`, `no_viewport=True`, `locale="es-MX"`, `timezone_id="America/Mexico_City"`), con fallback a `headless=True`, a Chromium incluido y auto-instalación (`patchright install chromium`) si falta el ejecutable.
+  - Inyecta `GOOGLE_CONSENT_COOKIES` (`SOCS`, `CONSENT`) al inicio y en `reset_for_new_destination()`.
+  - Aborta `image`, `media`, `font` y dominios de `BLOCKED_TELEMETRY_DOMAINS` vía `_handle_route()`.
+- **Extracción Directa en Cheapest (`_scrape_slot_once`):**
+  1. Navega directamente a `CHEAPEST_TFU` (`tfu=EgoIABAAGAAgAigB`) registrando listener para `GetShoppingResults` / `batchexecute`.
+  2. Ejecuta `_wait_for_direct_cheapest_settled()` (poll cada `400 ms`, límite `35.0s`), vigilando exclusivamente los 3 loaders reales: `div.DU29of` en `.bU1Yvc`, `VfPpkd-JGcpL-P1ekSe` y `VfPpkd-qNpTzb-P1ekSe`. Requiere `activeLoaders == 0`, `elapsed >= 1.5s`, `cardsCount > 0` y 1 lectura confirmatoria `500 ms` después sin cambios de precio.
+  3. Verifica coherencia de moneda en URL, footer, tarjetas y `ds:1` (`_detect_page_currency_mismatch`); si falla, reintenta una vez forzando `curr=`.
+  4. Extrae tarjetas seccionadas (`_extract_sectioned_dom_cards`: `top` vs `other`), aplica red de seguridad `_sort_results_by_price()` si `prelim_min > tab_hint_price * 1.02`, filtra al corredor esperado (`_filter_offers_for_corridor`) y consolida (`consolidate_slot_offers()`).
+- **Cadena de Fallback (`scrape_date_slot`) y Multi-GL (`scrape_date_slot_multi_gl`):**
+  - Si falla el proxy en el navegador, cambia in-place a conexión directa (`_switch_to_direct_in_place`); si el navegador falla, cae a **Layer 3A** (`scrape_via_curl_cffi_ssr`) y luego a **Layer 3B** (`scrape_via_fast_flights_fallback`: `primp` `chrome_145` -> `fast-flights`).
+  - `scrape_date_slot_multi_gl()` recorre todo el `gl_pool`, espera `1.0..1.8s` entre mercados, descarta outliers anómalos `< 0.30 * mediana_otros` (protección anti-fuga de divisa cross-market) y elige el ganador por menor `(effective_price, pool_index)`.
+
+### `src/alerts.py`
+- **Elegibilidad:** Ignora slots `FUTURE_RELEASE` (>330d) y slots con `is_self_transfer=True` si `filter_config["hide_self_transfer"]` está activo.
+- **Disparadores (`evaluate_slot_alert_triggers`) sobre `effective_price = cheapest_tab_price or best_tab_price`:**
+  1. `TARGET_BREACH` (**Meta**): si `target_price > 0` y `effective_price <= target_price`:
+     - Primer cruce (`last_alerted_at is None` o `last_alerted_price is None` o `last_alerted_price > target_price`), **o**
+     - Cruce desde arriba (`prev_effective_price > target_price`), **o**
+     - Caída adicional `>= 3%` respecto a `last_alerted_price` (`effective_price <= last_alerted_price * 0.97`).
+  2. `ALL_TIME_LOW` (**Bajo Histórico**): requiere `historical_min_price > 0` previo en BD y `effective_price < historical_min_price`, y además una caída `>= 2%` respecto a `reference_low = last_atl_alerted_price or historical_min_price` (`effective_price <= reference_low * 0.98`).
+- **Formato y Envío:** `format_consolidated_destination_digest()` ordena los slots disparados por precio ascendente y genera un único HTML (`parse_mode="HTML"`) por destino con enlace `[Reservar]` normalizado a `gl=winning_gl` y `tfu=CHEAPEST_TFU`. `send_telegram_message()` incluye fallback automático a texto plano si la API de Telegram rechaza el HTML.
+
+### `src/runner.py`
+- **`ProxyCircuitBreaker`:** Deshabilita toda una cuenta de proxy (`exhausted_accounts`) si ocurre error HTTP `402`/`407`/cuota/auth o `3` fallos consecutivos de túnel/timeout.
+- **Manejo de señales:** Registra `SIGTERM` y `SIGINT` en el hilo principal (`_GracefulShutdown`) para garantizar que el bloque `finally` ejecute la Fase 3 y no se pierdan resultados ya scrapeados en RAM.
+- **Flags CLI (`python -m src.runner`):**
+  - `--max-slots N` (default `500`)
+  - `--force-all` (ignora `check_interval_minutes`)
+  - `--destination-id ID`
+  - `--slot-id ID`
+  - `--shard-index K` (base 0, default `0`)
+  - `--total-shards M` (default `1`)
+  - `--dry-run` (scrapea sin escribir en Neon ni enviar Telegram)
+  - `--init-db-only` (inicializa/migra esquema y sale)
+
+### `app.py`
+- **Acceso:** Protegido por `APP_PASSWORD` vía `hmac.compare_digest`.
+- **Top Metrics Ribbon:** Corredores Activos (`X / 50`), Fechas Rastreadas (`X / 500` + en ventana / espera 330d), Mejor Tarifa Global Hoy y Tarifas Bajo Meta.
+- **Tab 1 — Matriz de Precios (`@st.fragment`):** Selector de destino o vista global, banner de corredor y filtros, tabla comparativa con columna `POS` (`last_winning_gl`) y links dinámicos a Google Flights, gráfico de barras agrupadas Más Baratos vs. Mejores, gráficos históricos Plotly **solo-líneas** (`mode="lines"`, sin markers) con ventana `7/14/30/60/90` días, y cajón para pausar/activar/borrar destinos o slots.
+- **Tab 2 — Destinos y Fechas (`@st.fragment`):**
+  - Paso 1: Crear/editar/eliminar destino, `gl_pool` multiselect (`SUPPORTED_GL_MARKETS = MX, IT, DE, ES, US`), cabina, intervalo (`60, 180, 240, 360` min) y `FilterProfile` completo, con validación anti-duplicados.
+  - Paso 2: Bandeja de fechas guardadas, casilla `Reemplazar fechas actuales`, y 4 modos: **Calendario** (staging tray + botones `+7 días` y `+4 semanas`), **Pegar fechas** (`parse_bulk_date_lines` bulk por salto de línea con formato estricto `dd/mm/aaaa - dd/mm/aaaa` para `round-trip` o `dd/mm/aaaa` para `one-way`), **Generador automático** (`generate_date_matrix`) y **Pegar URLs** (`parse_pasted_urls`).
+- **Tab 3 — Escáner y Alertas (`@st.fragment`):**
+  - Escáner en vivo (por destino, por `date_slot` o lote de cola vencida `1..25` slots) ejecutado en `ThreadPoolExecutor` con barra de progreso.
+  - Probador de tarjeta digest en Telegram (`send_test_digest_alert`).
+  - Distribución de `extraction_source` (últimos 7 días), tabla de `alert_logs` (últimas 40) y herramienta de diagnóstico de red/proxies (`test_proxy_connection`).
+
+### `scripts/` y `tests/`
+- `scripts/benchmark_http_vs_browser.py`: Compara modo Browser vs HTTP `curl_cffi` `ds:1` en modo 100% solo lectura y sin consumir Webshare (`PROXY_LIST=""`), midiendo bytes transferidos vía CDP `Network.loadingFinished` y guardando resultados en `tmp/benchmark_ab.csv`.
+- `scripts/simulate_alert_triggers.py`: Audita cotas MIN/MAX/Meta por destino en Neon y ejecuta simulaciones de `TARGET_BREACH`, `ALL_TIME_LOW` y supresión `-0.5%` restaurando exactamente `date_slots`, `destinations`, `price_snapshots` y `alert_logs` en `finally`.
+- `tests/test_dashboard_performance.py`: Contiene 31 benchmarks/pruebas (`bench_1` a `bench_31`) que validan pooling DB, caché 30s, CRUD completo, `AppTest` de Streamlit, `ProxyCircuitBreaker`, triggers y HTML de alertas, redacción de proxies, consolidación de ofertas, espera directa de `CHEAPEST_TFU`, sharding en 6 shards, competencia Multi-GL, flujo de 3 fases `[NEON_SLEEP]`, retry Neon, escudo anti-divisa extranjera y parser bulk de fechas (`parse_bulk_date_lines`).
+
+---
+
+## 6. Automatización en GitHub Actions (`.github/workflows/flight_tracker.yml`)
+
+- **Disparador:** `workflow_dispatch` (pensado para ser invocado por un scheduler externo como `cron-job.org` cada hora), con inputs `max_slots` (`'500'`) y `force_all` (`false`).
+- **Concurrencia:** `group: flight-tracker-scanner`, `cancel-in-progress: false`.
+- **Estrategia:** `matrix.shard: [0, 1, 2, 3, 4, 5]` (`fail-fast: false`, `timeout-minutes: 45`, runner `ubuntu-latest`, Python `3.12`).
+- **Entorno de ejecución por shard:**
+  - Cachea binarios de navegador en `~/.cache/ms-playwright`.
+  - Instala `xvfb`, `libgbm1`, `libasound2t64` y `patchright install chrome`.
+  - Instala e inicia `cloudflare-warp` en modo proxy local en el puerto `40000` (`continue-on-error: true`, con fallback automático a conexión directa si WARP no escucha).
+  - Ejecuta `xvfb-run --auto-servernum --server-args="-screen 0 1920x1080x24" python -m src.runner --shard-index ${{ matrix.shard }} --total-shards 6 --max-slots $MAX_SLOTS $FORCE_FLAG` con `HEADLESS_MODE='false'` y `SOCKS5_PROXY='socks5://127.0.0.1:40000'`.
+- **Secrets requeridos en GitHub (`Settings → Secrets and variables → Actions`):**
+  - `DATABASE_URL`
+  - `TELEGRAM_BOT_TOKEN`
+  - `TELEGRAM_CHAT_ID`
+  - `PROXY_LIST` *(opcional)*
+
+---
+
+## 7. Variables de Entorno y Configuración
+
+| Variable | Requerida | Default en `src/config.py` | Descripción |
+| --- | --- | --- | --- |
+| `DATABASE_URL` | Sí | `""` | Cadena de conexión PostgreSQL de Neon (`sslmode=require`). |
+| `TELEGRAM_BOT_TOKEN` | Para alertas | `""` | Token del bot obtenido con `@BotFather`. |
+| `TELEGRAM_CHAT_ID` | Para alertas | `""` | ID numérico de chat/usuario/grupo receptor. |
+| `APP_PASSWORD` | Para UI | `"flightpulse-matrix-2026"` | Contraseña de acceso a `app.py`. |
+| `MAX_DESTINATIONS` | No | `50` | Límite máximo de destinos activos simultáneos. |
+| `MAX_SLOTS_PER_DESTINATION` | No | `10` | Límite máximo de `date_slots` activos por destino. |
+| `MAX_SLOTS_PER_RUN` | No | `500` | Máximo de slots procesados por ejecución/shard. |
+| `DEFAULT_CHECK_INTERVAL_MINUTES` | No | `60` | Intervalo por defecto de re-escaneo por destino. |
+| `DUE_GRACE_MINUTES` | No | `5` | Ventana de gracia para evitar perder turnos por jitter del cron. |
+| `GOOGLE_FLIGHTS_MAX_ADVANCE_DAYS` | No | `330` | Horizonte máximo de publicación de Google Flights. |
+| `DEFAULT_CURRENCY` | No | `"MXN"` | Moneda por defecto para URLs y validación estricta. |
+| `DEFAULT_GL` | No | `"MX"` | País/POS por defecto cuando no hay pool explícito. |
+| `DEFAULT_HL` | No | `"es"` | Idioma por defecto para Google Flights. |
+| `SOCKS5_PROXY` | No | `""` (`.env.example`: `socks5://127.0.0.1:40000`) | Proxy Nivel 1 (Cloudflare WARP local). |
+| `PROXY_LIST` | No | `""` | Lista separada por comas/líneas de proxies Nivel 3 (`http://user:pass@ip:port` o `ip:port:user:pass`). |
+| `HEADLESS_MODE` | No | `"true"` (`.env.example` / CI: `false`) | Modo headless del navegador (`false` bajo `xvfb-run` para máximo stealth). |
+| `NAVIGATION_TIMEOUT_MS` | No | `35000` | Timeout de carga de página en milisegundos. |
+| `CHEAPEST_TAB_WAIT_MS` | No | `1500` | Constante de espera auxiliar para la pestaña Cheapest. |
+| `LOG_LEVEL` | No | `"INFO"` | Nivel de logging de Python (`DEBUG`, `INFO`, `WARNING`, `ERROR`). |
+
+---
+
+## 8. Instalación, Uso Local y Verificación
+
 ```bash
+# 1. Crear entorno virtual e instalar dependencias
 python -m venv .venv
-source .venv/bin/activate  # On Windows: .venv\Scripts\activate
+source .venv/bin/activate        # En Windows PowerShell: .venv\Scripts\Activate.ps1
 pip install -r requirements.txt
 patchright install chrome
 
+# 2. Configurar variables de entorno
 cp .env.example .env
-# Edit .env with your DATABASE_URL, TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID, APP_PASSWORD
+# Editar .env con DATABASE_URL, TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID y APP_PASSWORD
 
-# Initialize database schema
+# 3. Inicializar/migrar esquema en Neon PostgreSQL
 python -m src.runner --init-db-only
 
-# Run a sharded batch check from CLI (e.g., shard 0 of 6)
+# 4. Ejecutar el runner en modo prueba (sin escribir BD ni enviar Telegram)
+python -m src.runner --shard-index 0 --total-shards 6 --max-slots 5 --dry-run
+
+# 5. Ejecutar un shard real (p. ej. shard 0 de 6)
 python -m src.runner --shard-index 0 --total-shards 6 --max-slots 500
 
-# Launch the Streamlit Control Center
+# 6. Lanzar el Control Center de Streamlit
 streamlit run app.py
 
-# Run functional & performance tests
+# 7. Ejecutar la suite completa de pruebas y benchmarks (31 checks)
+# Nota: bench_1..bench_11 requieren DATABASE_URL configurado (Neon accesible)
 python tests/test_dashboard_performance.py
+
+# 8. Scripts de diagnóstico (opcional)
+python scripts/benchmark_http_vs_browser.py
+python scripts/simulate_alert_triggers.py
 ```
+
+---
+
+## 9. Invariantes y Reglas Críticas para Modificaciones
+
+Cualquier cambio futuro al repositorio debe preservar estas invariantes:
+
+1. **Arquitectura 3-Fases `[NEON_SLEEP]`:** En `src/runner.py`, la Fase 2 nunca debe abrir conexiones ni ejecutar queries a PostgreSQL. Toda lectura va antes de `close_db_connection()` en Fase 1 y toda escritura/alerta va en el `finally` de Fase 3.
+2. **Privacidad y Redacción de Proxies:** Toda excepción o mensaje de log que involucre canales de red debe pasar por `redact_proxy_for_log()`, `redact_account_for_log()` o `sanitize_log_text()`. Nunca imprimir `PROXY_LIST` ni URLs `user:pass@ip:port` en stdout/stderr (los logs de GitHub Actions pueden ser públicos).
+3. **Escudo de Moneda y Corredor:** Nunca aceptar ofertas cuya moneda en `aria-label`, nodo de precio o token `ds:1` difiera de `expected_currency`, ni ofertas con aeropuertos fuera de los IATAs del corredor `N:M` codificados en `?tfs=`.
+4. **Ventana de 330 Días:** Los slots `FUTURE_RELEASE` (`> 330` días) no deben incluirse en colas de scraping (`fetch_shard_due_work_package`, `fetch_due_date_slots`) ni en alertas de Telegram (`evaluate_slot_alert_triggers`, `format_consolidated_destination_digest`).
+5. **URLs de Reserva Dinámicas:** Todo enlace a Google Flights generado para UI o Telegram debe construirse con `normalize_flights_url(..., tfu=CHEAPEST_TFU, gl=winning_gl)` para abrir exactamente la vista y mercado donde ganó la tarifa.
+6. **Gráficos Históricos en `app.py`:** Mantener los gráficos de evolución histórica en modo solo-línea (`mode="lines"`, sin `markers=True` ni `mode="lines+markers"`), validado explícitamente por `tests/test_dashboard_performance.py` (`bench_30`).
+7. **Límites de Capacidad y Caché DB:** Toda nueva mutación SQL en `src/db.py` debe llamar a `clear_db_cache()` tras `commit()`, respetar los límites `MAX_DESTINATIONS` (`50`) y `MAX_SLOTS_PER_DESTINATION` (`10`), y usar `_execute_with_neon_retry` en rutas críticas del runner.

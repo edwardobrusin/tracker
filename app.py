@@ -70,6 +70,7 @@ from src.tfs_builder import (
     generate_date_matrix,
     normalize_flights_url,
     normalize_iata_codes,
+    parse_bulk_date_lines,
     parse_iata_list,
     parse_pasted_urls,
 )
@@ -1358,9 +1359,10 @@ def render_tab2_destination_and_generator() -> None:
         key="step2_replace_existing",
     )
 
-    opt_b_tab, opt_a_tab, opt_c_tab = st.tabs(
+    opt_b_tab, opt_d_tab, opt_a_tab, opt_c_tab = st.tabs(
         [
             "Calendario",
+            "Pegar fechas",
             "Generador automático",
             "Pegar URLs",
         ]
@@ -1746,6 +1748,133 @@ def render_tab2_destination_and_generator() -> None:
                         st.error(str(exc))
             else:
                 st.warning("No se detectaron enlaces válidos de Google Flights.")
+
+    # --------------------------------------------------------------------------
+    # BULK TEXT DATE PASTE
+    # --------------------------------------------------------------------------
+    with opt_d_tab:
+        is_one_way_dest = dest_trip.strip().lower() in ("one-way", "one_way", "oneway")
+        if is_one_way_dest:
+            bulk_help = "Solo ida: escribe o pega una fecha por línea en formato dd/mm/aaaa."
+            bulk_placeholder = "01/05/2027\n10/06/2027\n22/07/2027"
+        else:
+            bulk_help = "Viaje redondo: escribe o pega un rango por línea en formato dd/mm/aaaa - dd/mm/aaaa (salida - regreso)."
+            bulk_placeholder = "01/05/2027 - 15/05/2027\n10/06/2027 - 24/06/2027\n22/07/2027 - 05/08/2027"
+
+        st.caption(bulk_help)
+        raw_dates_input = st.text_area(
+            "Fechas (una por línea)",
+            height=160,
+            placeholder=bulk_placeholder,
+            help=bulk_help,
+            key=f"optd_bulk_dates_textarea_{dest_id}",
+        )
+
+        if raw_dates_input.strip():
+            parsed_bulk = parse_bulk_date_lines(
+                raw_text=raw_dates_input,
+                trip_type=dest_trip,
+                existing_pairs=None if replace_mode else saved_pairs,
+            )
+            valid_bulk = parsed_bulk["valid_slots"]
+            bulk_errors = parsed_bulk["errors"]
+            dups_skipped = parsed_bulk["duplicates_skipped"]
+
+            future_count = sum(1 for item in valid_bulk if item["window_status"] == "FUTURE_RELEASE")
+            summary_parts: list[str] = [f"**{len(valid_bulk)}** fecha(s) válida(s)"]
+            if future_count:
+                summary_parts.append(f"**{future_count}** en espera (>330 días)")
+            if dups_skipped:
+                summary_parts.append(f"**{dups_skipped}** duplicado(s) omitido(s)")
+            if bulk_errors:
+                summary_parts.append(f"**{len(bulk_errors)}** línea(s) rechazada(s)")
+
+            if valid_bulk:
+                st.info(" • ".join(summary_parts))
+            else:
+                st.warning(" • ".join(summary_parts))
+
+            if bulk_errors:
+                with st.expander(f"Líneas rechazadas ({len(bulk_errors)})", expanded=True):
+                    for err in bulk_errors:
+                        st.markdown(f"- **Línea {err['line_number']}** (`{err['raw_line']}`): {err['reason']}")
+
+            if valid_bulk:
+                existing_active_count = 0 if replace_mode else sum(1 for sv in saved_slots if sv.get("is_active", True))
+                available_dest_slots = max(0, MAX_SLOTS_PER_DESTINATION - existing_active_count)
+
+                if available_dest_slots == 0:
+                    st.warning(
+                        f"El destino ya tiene {MAX_SLOTS_PER_DESTINATION}/{MAX_SLOTS_PER_DESTINATION} fechas activas. "
+                        "Activa 'Reemplazar fechas actuales' o borra fechas guardadas para continuar."
+                    )
+                elif len(valid_bulk) > available_dest_slots:
+                    st.warning(
+                        f"Se detectaron {len(valid_bulk)} fechas válidas, pero solo hay {available_dest_slots} espacio(s) "
+                        f"disponible(s) (límite {MAX_SLOTS_PER_DESTINATION} por destino). Se guardarán las primeras {available_dest_slots}."
+                    )
+
+                slots_ready: list[dict[str, Any]] = []
+                preview_bulk: list[dict[str, Any]] = []
+                for item in valid_bulk:
+                    out_str = item["outbound_date"]
+                    ret_str = item["return_date"]
+                    w_info = item["window_info"]
+                    slot_url = build_google_flights_url(
+                        origin=dest_origin,
+                        destination=dest_code,
+                        outbound_date=out_str,
+                        return_date=ret_str,
+                        trip_type=dest_trip,
+                        filter_profile=dest_profile,
+                        curr=dest_curr,
+                        gl=dest_gl,
+                        hl=dest_hl,
+                        tfu=CHEAPEST_TFU,
+                    )
+                    slots_ready.append(
+                        {
+                            "label": item["label"],
+                            "outbound_date": out_str,
+                            "return_date": ret_str,
+                            "google_flights_url": slot_url,
+                        }
+                    )
+                    preview_bulk.append(
+                        {
+                            "Etiqueta": item["label"],
+                            "Ida": out_str,
+                            "Vuelta": ret_str or "—",
+                            "Ventana": w_info["badge"],
+                            "Google Flights": slot_url,
+                        }
+                    )
+
+                st.dataframe(
+                    pd.DataFrame(preview_bulk),
+                    width="stretch",
+                    hide_index=True,
+                )
+
+                slots_to_save = slots_ready[:available_dest_slots] if available_dest_slots > 0 else []
+                if st.button(
+                    f"Guardar {len(slots_to_save)} fecha(s) en {target_dest['name']}",
+                    key="save_optd_btn",
+                    type="primary",
+                    disabled=(len(slots_to_save) == 0),
+                    width="stretch",
+                ):
+                    try:
+                        inserted = bulk_create_date_slots(
+                            destination_id=dest_id,
+                            slots=slots_to_save,
+                            replace_existing=replace_mode,
+                        )
+                        clear_db_cache()
+                        st.success(f"Se guardaron {len(inserted)} fecha(s) en **{target_dest['name']}**.")
+                        st.rerun()
+                    except Exception as exc:
+                        st.error(str(exc))
 
 
 # ==============================================================================

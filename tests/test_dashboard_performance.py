@@ -90,6 +90,7 @@ from src.tfs_builder import (
     encode_tfs_protobuf,
     format_date_slot_label,
     generate_date_matrix,
+    parse_bulk_date_lines,
     parse_pasted_urls,
 )
 
@@ -2198,6 +2199,103 @@ def bench_30_currency_shield_and_line_charts() -> None:
     measure("30. unit_currency_shield_line_charts", _currency_and_chart_test)
 
 
+def bench_31_bulk_date_lines_parser() -> None:
+    """Verify parse_bulk_date_lines() cleaning, strict validation, dedup, and window classification."""
+    def _bulk_date_tests() -> str:
+        from src.tfs_builder import CHEAPEST_TFU
+
+        today = datetime.date.today()
+        active_out_1 = today + datetime.timedelta(days=30)
+        active_ret_1 = active_out_1 + datetime.timedelta(days=7)
+        active_out_2 = today + datetime.timedelta(days=60)
+        active_ret_2 = active_out_2 + datetime.timedelta(days=10)
+        future_out = today + datetime.timedelta(days=380)
+        future_ret = future_out + datetime.timedelta(days=14)
+        past_out = today - datetime.timedelta(days=5)
+        past_ret = today + datetime.timedelta(days=5)
+
+        fmt = "%d/%m/%Y"
+        iso = "%Y-%m-%d"
+
+        # 1. Valid round-trip with dirty copy-paste (NBSP, zero-width, tabs, bullets, dashes, blank lines, trailing ,;)
+        dirty_rt = (
+            f"\r\n"
+            f"  - {active_out_1.strftime(fmt)}\u00a0–\u00a0{active_ret_1.strftime(fmt)},  \r\n"
+            f"\t•\t{active_out_2.strftime(fmt)}—{active_ret_2.strftime(fmt)};\n"
+            f"   \n"
+            f"1) {future_out.strftime(fmt)}--{future_ret.strftime(fmt)}\n"
+            f"2. {active_out_1.strftime(fmt)}\u200b - {active_ret_1.strftime(fmt)}\n"
+        )
+        res_rt = parse_bulk_date_lines(dirty_rt, trip_type="round-trip")
+        assert len(res_rt["valid_slots"]) == 3, f"Expected 3 valid slots, got {res_rt}"
+        assert res_rt["errors"] == [], f"Unexpected errors: {res_rt['errors']}"
+        assert res_rt["duplicates_skipped"] == 1
+        assert res_rt["valid_slots"][0]["outbound_date"] == active_out_1.strftime(iso)
+        assert res_rt["valid_slots"][0]["return_date"] == active_ret_1.strftime(iso)
+        assert res_rt["valid_slots"][0]["window_status"] == "ACTIVE_WINDOW"
+        assert res_rt["valid_slots"][2]["window_status"] == "FUTURE_RELEASE"
+
+        # Verify URL generation with CHEAPEST_TFU and FilterProfile
+        prof = FilterProfile(max_stops=1, seat="economy", adults=1)
+        url_rt = build_google_flights_url(
+            origin="MEX",
+            destination="MAD",
+            outbound_date=res_rt["valid_slots"][0]["outbound_date"],
+            return_date=res_rt["valid_slots"][0]["return_date"],
+            trip_type="round-trip",
+            filter_profile=prof,
+            tfu=CHEAPEST_TFU,
+        )
+        assert f"tfu={CHEAPEST_TFU}" in url_rt
+
+        # 2. Valid one-way + rejection of range in one-way + rejection of single date in round-trip
+        ow_input = (
+            f"* {active_out_1.strftime(fmt)},\n"
+            f"{future_out.strftime(fmt)}\n"
+            f"{active_out_1.strftime(fmt)} - {active_ret_1.strftime(fmt)}\n"
+        )
+        res_ow = parse_bulk_date_lines(ow_input, trip_type="one-way")
+        assert len(res_ow["valid_slots"]) == 2
+        assert res_ow["valid_slots"][0]["return_date"] is None
+        assert res_ow["valid_slots"][0]["window_status"] == "ACTIVE_WINDOW"
+        assert res_ow["valid_slots"][1]["window_status"] == "FUTURE_RELEASE"
+        assert len(res_ow["errors"]) == 1
+        assert res_ow["errors"][0]["line_number"] == 3
+
+        res_rt_single = parse_bulk_date_lines(active_out_1.strftime(fmt), trip_type="round-trip")
+        assert len(res_rt_single["valid_slots"]) == 0
+        assert len(res_rt_single["errors"]) == 1
+
+        # 3. Rejection of invalid formats, impossible calendar dates, return < outbound, and expired dates
+        bad_input = (
+            "\n"
+            "2027-05-01 - 2027-05-15\n"
+            "1/5/2027 - 15/5/2027\n"
+            "31/02/2027 - 05/03/2027\n"
+            f"{active_ret_1.strftime(fmt)} - {active_out_1.strftime(fmt)}\n"
+            f"{past_out.strftime(fmt)} - {past_ret.strftime(fmt)}\n"
+            "01-05-2027 - 15-05-2027\n"
+        )
+        res_bad = parse_bulk_date_lines(bad_input, trip_type="round-trip")
+        assert len(res_bad["valid_slots"]) == 0
+        assert len(res_bad["errors"]) == 6
+        assert [e["line_number"] for e in res_bad["errors"]] == [2, 3, 4, 5, 6, 7]
+
+        # 4. Deduplication against existing saved pairs
+        existing = {(active_out_1.strftime(iso), active_ret_1.strftime(iso))}
+        dup_input = (
+            f"{active_out_1.strftime(fmt)} - {active_ret_1.strftime(fmt)}\n"
+            f"{active_out_2.strftime(fmt)} - {active_ret_2.strftime(fmt)}\n"
+        )
+        res_dup = parse_bulk_date_lines(dup_input, trip_type="round-trip", existing_pairs=existing)
+        assert len(res_dup["valid_slots"]) == 1
+        assert res_dup["duplicates_skipped"] == 1
+
+        return "Dirty copy-paste, one-way/round-trip guards, strict formats, dedup & window status OK"
+
+    measure("31. unit_bulk_date_lines_parser", _bulk_date_tests)
+
+
 def print_summary_table() -> None:
     print("\n" + "=" * 108)
     print(f"{'ACTION':<38} | {'TIME (ms)':>10} | {'SQL':>5} | {'CONNS':>5} | {'STATUS':<6} | {'DETAIL'}")
@@ -2242,6 +2340,7 @@ def main() -> int:
     bench_28_ram_buffer_neon_sleep_and_flush()
     bench_29_neon_retry_and_idempotent_flush()
     bench_30_currency_shield_and_line_charts()
+    bench_31_bulk_date_lines_parser()
     print_summary_table()
     return 0
 

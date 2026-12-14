@@ -23,7 +23,13 @@ from datetime import date, datetime, timedelta
 from typing import Any, Optional, Sequence
 from urllib.parse import parse_qs, urlencode, urlparse, urlunparse
 
-from src.config import DEFAULT_CURRENCY, DEFAULT_GL, DEFAULT_HL, MAX_SLOTS_PER_DESTINATION
+from src.config import (
+    DEFAULT_CURRENCY,
+    DEFAULT_GL,
+    DEFAULT_HL,
+    MAX_SLOTS_PER_DESTINATION,
+    get_flight_window_status,
+)
 
 __all__ = [
     "BEST_TFU",
@@ -39,6 +45,7 @@ __all__ = [
     "normalize_flights_url",
     "normalize_google_flights_url",
     "format_date_slot_label",
+    "parse_bulk_date_lines",
     "parse_pasted_urls",
     "generate_date_matrix",
 ]
@@ -460,6 +467,7 @@ def build_google_flights_url(
     curr: str = DEFAULT_CURRENCY,
     gl: str = DEFAULT_GL,
     hl: str = DEFAULT_HL,
+    tfu: str = BEST_TFU,
 ) -> str:
     """
     Build a complete, locale-locked Google Flights search URL with an encoded `?tfs=` parameter.
@@ -477,7 +485,7 @@ def build_google_flights_url(
         "curr": (curr or DEFAULT_CURRENCY).strip().upper(),
         "gl": (gl or DEFAULT_GL).strip().upper(),
         "hl": (hl or DEFAULT_HL).strip().lower(),
-        "tfu": BEST_TFU,
+        "tfu": (tfu or BEST_TFU).strip(),
     }
     return f"https://www.google.com/travel/flights/search?{urlencode(query_params)}"
 
@@ -834,7 +842,159 @@ def parse_pasted_urls(
 
     return parsed_slots
 
-    return parsed_slots
+
+_BULK_INVISIBLE_SPACES_RE = re.compile(r"[\u200b-\u200d\u2060\ufeff]")
+_BULK_WHITESPACE_RE = re.compile(r"[ \t]+")
+_BULK_PREFIX_RE = re.compile(r"^(?:[-*•◦▪]\s+|\d+[.)]\s+)")
+_BULK_DASH_RE = re.compile(r"[\u2010\u2012\u2013\u2014\u2212]|--+")
+_STRICT_DMY_RE = re.compile(r"^(\d{2})/(\d{2})/(\d{4})$")
+_STRICT_DMY_RANGE_RE = re.compile(r"^(\d{2}/\d{2}/\d{4})\s*-\s*(\d{2}/\d{2}/\d{4})$")
+
+
+def parse_bulk_date_lines(
+    raw_text: str,
+    trip_type: str = "round-trip",
+    existing_pairs: Optional[Sequence[tuple[str, Optional[str]]] | set[tuple[str, Optional[str]]]] = None,
+) -> dict[str, Any]:
+    """
+    Parse, clean, and strictly validate bulk date lines (`dd/mm/aaaa` or `dd/mm/aaaa - dd/mm/aaaa`)
+    against `trip_type`, calendar validity, `get_flight_window_status()`, and duplicates.
+    """
+    normalized_text = (raw_text or "").replace("\r\n", "\n").replace("\r", "\n")
+    is_one_way = (trip_type or "round-trip").strip().lower() in ("one-way", "one_way", "oneway")
+
+    seen_pairs: set[tuple[str, Optional[str]]] = set(existing_pairs) if existing_pairs else set()
+    valid_slots: list[dict[str, Any]] = []
+    errors: list[dict[str, Any]] = []
+    duplicates_skipped = 0
+
+    for line_num, raw_line in enumerate(normalized_text.split("\n"), start=1):
+        cleaned = raw_line.replace("\u00a0", " ")
+        cleaned = _BULK_INVISIBLE_SPACES_RE.sub("", cleaned)
+        cleaned = _BULK_WHITESPACE_RE.sub(" ", cleaned).strip()
+        if not cleaned:
+            continue
+
+        cleaned = _BULK_PREFIX_RE.sub("", cleaned).strip()
+        cleaned = cleaned.rstrip(",; \t").strip()
+        cleaned = _BULK_DASH_RE.sub("-", cleaned)
+        cleaned = _BULK_WHITESPACE_RE.sub(" ", cleaned).strip()
+
+        out_raw: Optional[str] = None
+        ret_raw: Optional[str] = None
+
+        if is_one_way:
+            if _STRICT_DMY_RANGE_RE.match(cleaned) or ("-" in cleaned and "/" in cleaned):
+                errors.append(
+                    {
+                        "line_number": line_num,
+                        "raw_line": raw_line.strip(),
+                        "reason": "Destino solo ida: no se permiten rangos, usa dd/mm/aaaa.",
+                    }
+                )
+                continue
+            if not _STRICT_DMY_RE.match(cleaned):
+                errors.append(
+                    {
+                        "line_number": line_num,
+                        "raw_line": raw_line.strip(),
+                        "reason": "Formato inválido: se esperaba dd/mm/aaaa (ej. 01/05/2027).",
+                    }
+                )
+                continue
+            out_raw = cleaned
+        else:
+            if _STRICT_DMY_RE.match(cleaned):
+                errors.append(
+                    {
+                        "line_number": line_num,
+                        "raw_line": raw_line.strip(),
+                        "reason": "Destino redondo: falta fecha de regreso (usa dd/mm/aaaa - dd/mm/aaaa).",
+                    }
+                )
+                continue
+            range_match = _STRICT_DMY_RANGE_RE.match(cleaned)
+            if not range_match:
+                errors.append(
+                    {
+                        "line_number": line_num,
+                        "raw_line": raw_line.strip(),
+                        "reason": "Formato inválido: se esperaba dd/mm/aaaa - dd/mm/aaaa (ej. 01/05/2027 - 15/05/2027).",
+                    }
+                )
+                continue
+            out_raw, ret_raw = range_match.group(1), range_match.group(2)
+
+        try:
+            out_dt = datetime.strptime(out_raw, "%d/%m/%Y").date()
+        except ValueError:
+            errors.append(
+                {
+                    "line_number": line_num,
+                    "raw_line": raw_line.strip(),
+                    "reason": f"Fecha de salida inexistente en el calendario ({out_raw}).",
+                }
+            )
+            continue
+
+        ret_dt: Optional[date] = None
+        if ret_raw is not None:
+            try:
+                ret_dt = datetime.strptime(ret_raw, "%d/%m/%Y").date()
+            except ValueError:
+                errors.append(
+                    {
+                        "line_number": line_num,
+                        "raw_line": raw_line.strip(),
+                        "reason": f"Fecha de regreso inexistente en el calendario ({ret_raw}).",
+                    }
+                )
+                continue
+            if ret_dt < out_dt:
+                errors.append(
+                    {
+                        "line_number": line_num,
+                        "raw_line": raw_line.strip(),
+                        "reason": "La fecha de regreso debe ser igual o posterior a la de salida.",
+                    }
+                )
+                continue
+
+        out_iso = out_dt.strftime("%Y-%m-%d")
+        ret_iso = ret_dt.strftime("%Y-%m-%d") if ret_dt else None
+        win_info = get_flight_window_status(out_iso, ret_iso)
+
+        if win_info["status"] == "EXPIRED":
+            errors.append(
+                {
+                    "line_number": line_num,
+                    "raw_line": raw_line.strip(),
+                    "reason": "Fecha expirada: la salida es anterior a hoy.",
+                }
+            )
+            continue
+
+        pair_key = (out_iso, ret_iso)
+        if pair_key in seen_pairs:
+            duplicates_skipped += 1
+            continue
+        seen_pairs.add(pair_key)
+
+        valid_slots.append(
+            {
+                "outbound_date": out_iso,
+                "return_date": ret_iso,
+                "label": format_date_slot_label(out_iso, ret_iso),
+                "window_status": win_info["status"],
+                "window_info": win_info,
+            }
+        )
+
+    return {
+        "valid_slots": valid_slots,
+        "errors": errors,
+        "duplicates_skipped": duplicates_skipped,
+    }
 
 
 # ==============================================================================
