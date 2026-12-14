@@ -21,7 +21,7 @@ concurrency:
 jobs:
   scan-flight-matrix:
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 55
     strategy:
       fail-fast: false
       matrix:
@@ -53,16 +53,19 @@ jobs:
 
       - name: Install Patchright Chrome & Xvfb Display Server
         run: |
-          sudo apt-get update -y
-          sudo apt-get install -y xvfb libgbm1 libasound2t64 || sudo apt-get install -y xvfb libgbm1
-          patchright install chrome || patchright install chromium
+          if ! dpkg -s xvfb libgbm1 libasound2t64 >/dev/null 2>&1; then
+            sudo apt-get update -y
+            sudo apt-get install -y --no-upgrade --no-install-recommends xvfb libgbm1 libasound2t64 || sudo apt-get install -y --no-upgrade --no-install-recommends xvfb libgbm1
+          fi
+          command -v google-chrome >/dev/null 2>&1 || patchright install chrome || patchright install chromium
 
       - name: Start Cloudflare WARP SOCKS5 Proxy (with Direct Fallback)
+        timeout-minutes: 4
         continue-on-error: true
         run: |
           curl -fsSL https://pkg.cloudflareclient.com/pubkey.gpg | sudo gpg --yes --dearmor --output /usr/share/keyrings/cloudflare-warp-archive-keyring.gpg
           echo "deb [signed-by=/usr/share/keyrings/cloudflare-warp-archive-keyring.gpg] https://pkg.cloudflareclient.com/ $(lsb_release -cs) main" | sudo tee /etc/apt/sources.list.d/cloudflare-client.list
-          sudo apt-get update -y && sudo apt-get install -y cloudflare-warp
+          sudo apt-get update -y && sudo apt-get install -y --no-install-recommends cloudflare-warp
           sudo warp-cli --accept-tos registration new || true
           sudo warp-cli --accept-tos mode proxy || true
           sudo warp-cli --accept-tos proxy port 40000 || true

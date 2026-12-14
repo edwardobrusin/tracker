@@ -61,6 +61,7 @@ from src.db import (
     connection_stats,
     create_destination,
     delete_destination,
+    estimate_destination_shard_weight,
     flush_shard_results_batch,
     get_connection,
     get_dashboard_summary,
@@ -2296,6 +2297,71 @@ def bench_31_bulk_date_lines_parser() -> None:
     measure("31. unit_bulk_date_lines_parser", _bulk_date_tests)
 
 
+def bench_32_weighted_shard_bin_packing() -> None:
+    """Verify weighted shard bin-packing separates heavy corridors/GL pools and remains deterministic."""
+    def _weighted_shard_test() -> str:
+        heavy_3x5 = {
+            "id": 101,
+            "name": "Heavy_3x5_5GL",
+            "active_slot_count": 10,
+            "gl_pool": "MX,IT,DE,ES,US",
+            "origin_airports": ["MEX", "NLU", "TLC"],
+            "destination_airports": ["NRT", "HND", "KIX", "ITM", "NGO"],
+        }
+        med_2x5_a = {
+            "id": 102,
+            "name": "Med_2x5_3GL_A",
+            "active_slot_count": 10,
+            "gl_pool": "MX,IT,DE",
+            "origin_airports": ["MEX", "NLU"],
+            "destination_airports": ["LHR", "LGW", "STN", "LTN", "LCY"],
+        }
+        med_2x5_b = {
+            "id": 103,
+            "name": "Med_2x5_3GL_B",
+            "active_slot_count": 10,
+            "gl_pool": "MX,IT,DE",
+            "origin": "MEX,NLU",
+            "destination": "CDG,ORY,BVA,LBG,XCR",
+        }
+        light_dests = [
+            {"id": 104, "name": "Light_1x1_3GL", "active_slot_count": 8, "gl_pool": "MX,IT,DE", "origin": "MEX", "destination": "MAD"},
+            {"id": 105, "name": "Light_1x1_2GL", "active_slot_count": 6, "gl_pool": "MX,IT", "origin": "MEX", "destination": "BCN"},
+            {"id": 106, "name": "Light_1x1_1GL", "active_slot_count": 5, "gl": "MX", "origin": "MEX", "destination": "CUN"},
+            {"id": 107, "name": "Minimal_A", "active_slot_count": 4},
+            {"id": 108, "name": "Minimal_B", "active_slot_count": 3},
+            {"id": 109, "name": "Minimal_C", "active_slot_count": 2},
+        ]
+        dests = [heavy_3x5, med_2x5_a, med_2x5_b, *light_dests]
+
+        assert estimate_destination_shard_weight(heavy_3x5) == 132.5
+        assert estimate_destination_shard_weight(med_2x5_a) == 57.0
+        assert estimate_destination_shard_weight(med_2x5_b) == 57.0
+        assert estimate_destination_shard_weight({"id": 107, "active_slot_count": 4}) == 4.0
+
+        shards = partition_destinations_into_shards(dests, total_shards=6)
+        shard_ids = [[int(d["id"]) for d in bucket] for bucket in shards]
+        flat_ids = [did for bucket in shard_ids for did in bucket]
+
+        assert len(flat_ids) == len(dests)
+        assert len(set(flat_ids)) == len(dests)
+        assert set(flat_ids) == {int(d["id"]) for d in dests}
+
+        heavy_shards = [idx for idx, ids in enumerate(shard_ids) if 101 in ids or 102 in ids or 103 in ids]
+        assert len(heavy_shards) == 3, f"Heavy corridors should be isolated in 3 distinct shards: {shard_ids}"
+
+        idx_101 = next(idx for idx, ids in enumerate(shard_ids) if 101 in ids)
+        assert shard_ids[idx_101] == [101], f"Heaviest shard should not receive extra destinations: {shard_ids}"
+
+        reversed_shards = partition_destinations_into_shards(list(reversed(dests)), total_shards=6)
+        assert [[int(d["id"]) for d in b] for b in reversed_shards] == shard_ids
+
+        loads = [round(sum(estimate_destination_shard_weight(d) for d in b), 2) for b in shards]
+        return f"6 shards disjoint & deterministic; weights={loads}"
+
+    measure("32. unit_weighted_shard_bin_packing", _weighted_shard_test)
+
+
 def print_summary_table() -> None:
     print("\n" + "=" * 108)
     print(f"{'ACTION':<38} | {'TIME (ms)':>10} | {'SQL':>5} | {'CONNS':>5} | {'STATUS':<6} | {'DETAIL'}")
@@ -2341,6 +2407,7 @@ def main() -> int:
     bench_29_neon_retry_and_idempotent_flush()
     bench_30_currency_shield_and_line_charts()
     bench_31_bulk_date_lines_parser()
+    bench_32_weighted_shard_bin_packing()
     print_summary_table()
     return 0
 

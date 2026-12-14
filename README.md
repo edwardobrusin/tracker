@@ -85,7 +85,7 @@
 │                     STREAMLIT CONTROL CENTER (app.py)                        │
 │  • Auth gate (APP_PASSWORD) + Top Metrics Ribbon (1 consulta CTE cacheada)   │
 │  • Tab 1: Matriz de Precios (POS, link dinámico, barras y líneas Plotly)     │
-│  • Tab 2: Destinos y Fechas (CRUD N:M, gl_pool, Calendario/Auto/URLs)        │
+│  • Tab 2: Destinos y Fechas (CRUD N:M, gl_pool, Calendario/Pegar fechas/Auto/URLs) │
 │  • Tab 3: Escáner en Vivo, Probador Telegram, Salud Scraper y Red/Proxies    │
 └──────────────────────────────────────┬───────────────────────────────────────┘
                                        │
@@ -118,7 +118,8 @@
 ```
 
 ### Cómo funciona el Sharding (`assign_destinations_to_shard`)
-- Los destinos activos se ordenan determinísticamente por `(-active_slot_count, destination_id)` y se asignan mediante **greedy bin-packing** (`partition_destinations_into_shards`) al shard con menor carga acumulada de slots activos en ventana (desempate por menor `shard_index`).
+- Cada destino activo en ventana recibe un peso estático estimado (`estimate_destination_shard_weight`) calculado a partir de `slots × gl_pool × complejidad_corredor(N×M)` (sin depender de `last_checked_at` ni tiempos en caliente).
+- Los destinos activos se ordenan determinísticamente por `(-weight, -active_slot_count, destination_id)` y se asignan mediante **greedy bin-packing ponderado** (`partition_destinations_into_shards`) al shard con menor carga acumulada (desempate por menor `shard_index`).
 - Esto garantiza que los `total_shards` (por defecto `6` en GitHub Actions) procesen subconjuntos **100% disjuntos** de destinos y nunca compitan por el mismo destino ni dupliquen alertas de Telegram.
 - Criterio de slot vencido (`due`): `is_active = TRUE` (slot y destino), `outbound_date` entre `CURRENT_DATE` y `CURRENT_DATE + 330 days`, `return_date` (si existe) `<= CURRENT_DATE + 330 days`, y `last_checked_at IS NULL` o `last_checked_at <= NOW() - ((check_interval_minutes - DUE_GRACE_MINUTES) * 1 minute)` (por defecto `60 - 5 = 55 min`).
 
@@ -262,7 +263,7 @@ Bitácora de alertas despachadas a Telegram.
 ### `scripts/` y `tests/`
 - `scripts/benchmark_http_vs_browser.py`: Compara modo Browser vs HTTP `curl_cffi` `ds:1` en modo 100% solo lectura y sin consumir Webshare (`PROXY_LIST=""`), midiendo bytes transferidos vía CDP `Network.loadingFinished` y guardando resultados en `tmp/benchmark_ab.csv`.
 - `scripts/simulate_alert_triggers.py`: Audita cotas MIN/MAX/Meta por destino en Neon y ejecuta simulaciones de `TARGET_BREACH`, `ALL_TIME_LOW` y supresión `-0.5%` restaurando exactamente `date_slots`, `destinations`, `price_snapshots` y `alert_logs` en `finally`.
-- `tests/test_dashboard_performance.py`: Contiene 31 benchmarks/pruebas (`bench_1` a `bench_31`) que validan pooling DB, caché 30s, CRUD completo, `AppTest` de Streamlit, `ProxyCircuitBreaker`, triggers y HTML de alertas, redacción de proxies, consolidación de ofertas, espera directa de `CHEAPEST_TFU`, sharding en 6 shards, competencia Multi-GL, flujo de 3 fases `[NEON_SLEEP]`, retry Neon, escudo anti-divisa extranjera y parser bulk de fechas (`parse_bulk_date_lines`).
+- `tests/test_dashboard_performance.py`: Contiene 32 benchmarks/pruebas (`bench_1` a `bench_32`) que validan pooling DB, caché 30s, CRUD completo, `AppTest` de Streamlit, `ProxyCircuitBreaker`, triggers y HTML de alertas, redacción de proxies, consolidación de ofertas, espera directa de `CHEAPEST_TFU`, sharding en 6 shards y bin-packing ponderado, competencia Multi-GL, flujo de 3 fases `[NEON_SLEEP]`, retry Neon, escudo anti-divisa extranjera y parser bulk de fechas (`parse_bulk_date_lines`).
 
 ---
 
@@ -270,11 +271,11 @@ Bitácora de alertas despachadas a Telegram.
 
 - **Disparador:** `workflow_dispatch` (pensado para ser invocado por un scheduler externo como `cron-job.org` cada hora), con inputs `max_slots` (`'500'`) y `force_all` (`false`).
 - **Concurrencia:** `group: flight-tracker-scanner`, `cancel-in-progress: false`.
-- **Estrategia:** `matrix.shard: [0, 1, 2, 3, 4, 5]` (`fail-fast: false`, `timeout-minutes: 45`, runner `ubuntu-latest`, Python `3.12`).
+- **Estrategia:** `matrix.shard: [0, 1, 2, 3, 4, 5]` (`fail-fast: false`, `timeout-minutes: 55`, runner `ubuntu-latest`, Python `3.12`).
 - **Entorno de ejecución por shard:**
   - Cachea binarios de navegador en `~/.cache/ms-playwright`.
-  - Instala `xvfb`, `libgbm1`, `libasound2t64` y `patchright install chrome`.
-  - Instala e inicia `cloudflare-warp` en modo proxy local en el puerto `40000` (`continue-on-error: true`, con fallback automático a conexión directa si WARP no escucha).
+  - Instala `xvfb`, `libgbm1`, `libasound2t64` solo si faltan (`--no-upgrade --no-install-recommends`) y omite reinstalar Chrome si `google-chrome` ya existe en el runner (fallback a `patchright install chrome || patchright install chromium`).
+  - Instala e inicia `cloudflare-warp` con `--no-install-recommends` y `timeout-minutes: 4` en modo proxy local en el puerto `40000` (`continue-on-error: true`, con fallback automático a conexión directa si WARP falla o expira).
   - Ejecuta `xvfb-run --auto-servernum --server-args="-screen 0 1920x1080x24" python -m src.runner --shard-index ${{ matrix.shard }} --total-shards 6 --max-slots $MAX_SLOTS $FORCE_FLAG` con `HEADLESS_MODE='false'` y `SOCKS5_PROXY='socks5://127.0.0.1:40000'`.
 - **Secrets requeridos en GitHub (`Settings → Secrets and variables → Actions`):**
   - `DATABASE_URL`

@@ -54,6 +54,7 @@ from src.config import (
 from src.db import (
     assign_destinations_to_shard,
     close_db_connection,
+    estimate_destination_shard_weight,
     fetch_shard_due_work_package,
     flush_shard_results_batch,
     init_db,
@@ -182,10 +183,14 @@ def run_sharded_dispatcher(
     close_db_connection()
 
     due_slots: list[dict[str, Any]] = work_pkg["due_slots"]
+    assigned_dests: list[dict[str, Any]] = work_pkg.get("assigned_destinations") or []
+    assigned_weight = round(sum(estimate_destination_shard_weight(d) for d in assigned_dests), 2)
     total_due = len(due_slots)
     logger.info(
-        "[NEON_SLEEP] Disconnected DB before scraping phase (%d due slots in RAM | shard=%d/%d).",
+        "[NEON_SLEEP] Disconnected DB before scraping phase (%d due slots, %d dests, weight=%.2f in RAM | shard=%d/%d).",
         total_due,
+        len(assigned_dests),
+        assigned_weight,
         shard_index,
         total_shards,
     )

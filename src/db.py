@@ -1231,14 +1231,50 @@ def delete_date_slot(slot_id: int) -> None:
     clear_db_cache()
 
 
+def _extract_active_slot_count(dest: dict[str, Any]) -> int:
+    for key in ("active_slot_count", "active_in_window_slots", "active_slots", "slot_count"):
+        if dest.get(key) is not None:
+            return max(0, int(dest[key]))
+    return 0
+
+
+def _count_airports_for_weight(raw_airports: Any, raw_code: Any) -> int:
+    value = raw_airports if raw_airports else raw_code
+    if not value:
+        return 1
+    try:
+        return max(1, len(parse_iata_list(value, expand_metro=True)))
+    except ValueError:
+        return 1
+
+
+def estimate_destination_shard_weight(dest: dict[str, Any]) -> float:
+    """
+    Estimate static scraping cost of an active destination for shard bin-packing.
+    Uses only static metadata (never last_checked_at or runtime timings).
+    """
+    slots = max(1, _extract_active_slot_count(dest))
+    raw_gl = dest.get("gl_pool") or dest.get("gl")
+    if raw_gl:
+        gl_tokens = parse_gl_pool(raw_gl, fallback=())
+        gl_count = len(gl_tokens) if gl_tokens else 1
+    else:
+        gl_count = 1
+    origin_count = _count_airports_for_weight(dest.get("origin_airports"), dest.get("origin"))
+    destination_count = _count_airports_for_weight(dest.get("destination_airports"), dest.get("destination"))
+    corridor_pairs = max(1, origin_count * destination_count)
+    corridor_multiplier = 1.0 + 0.15 * max(0, corridor_pairs - 4)
+    return round(slots * gl_count * corridor_multiplier, 2)
+
+
 def partition_destinations_into_shards(
     destinations: Sequence[dict[str, Any]],
     total_shards: int = 6,
 ) -> list[list[dict[str, Any]]]:
     """
-    Deterministic greedy bin-packing of active destinations across `total_shards` buckets.
-    Sorts destinations by `(-active_slot_count, destination_id)` and always assigns the
-    next destination to the shard with the lowest accumulated slot load (tie-break: lowest shard index).
+    Deterministic weighted greedy bin-packing of active destinations across `total_shards` buckets.
+    Sorts destinations by `(-weight, -active_slot_count, destination_id)` and always assigns the
+    next destination to the shard with the lowest accumulated weight (tie-break: lowest shard index).
     """
     if total_shards < 1:
         raise ValueError(f"total_shards must be >= 1, got {total_shards}")
@@ -1247,23 +1283,19 @@ def partition_destinations_into_shards(
         raw = d.get("id") if d.get("id") is not None else d.get("destination_id")
         return int(raw or 0)
 
-    def _slot_count(d: dict[str, Any]) -> int:
-        for k in ("active_slot_count", "active_in_window_slots", "active_slots", "slot_count"):
-            if d.get(k) is not None:
-                return max(0, int(d[k]))
-        return 0
+    weighted = [
+        (estimate_destination_shard_weight(d), _extract_active_slot_count(d), _dest_id(d), d)
+        for d in destinations
+    ]
+    weighted.sort(key=lambda item: (-item[0], -item[1], item[2]))
 
-    ordered = sorted(
-        destinations,
-        key=lambda d: (-_slot_count(d), _dest_id(d)),
-    )
     buckets: list[list[dict[str, Any]]] = [[] for _ in range(total_shards)]
-    loads = [0] * total_shards
+    loads = [0.0] * total_shards
 
-    for dest in ordered:
+    for weight, _, _, dest in weighted:
         best_shard = min(range(total_shards), key=lambda idx: (loads[idx], idx))
         buckets[best_shard].append(dict(dest))
-        loads[best_shard] += _slot_count(dest)
+        loads[best_shard] = round(loads[best_shard] + weight, 2)
 
     return buckets
 
