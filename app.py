@@ -17,6 +17,8 @@ from __future__ import annotations
 import concurrent.futures
 import datetime
 import hmac
+import threading
+import time
 from typing import Any, Optional
 
 import pandas as pd
@@ -953,7 +955,7 @@ def render_tab2_destination_and_generator() -> None:
     existing_cfg = FilterProfile.from_dict(existing_dest.get("filter_config") if existing_dest else {})
 
     with del_col:
-        if existing_dest is not None:
+        if existing_dest is not None and editing_dest_id is not None:
             st.markdown("<div style='height: 28px;'></div>", unsafe_allow_html=True)
             with st.popover("Eliminar destino", width="stretch"):
                 st.warning(
@@ -1952,9 +1954,20 @@ def render_tab3_scanner_and_logs() -> None:
             progress_bar = st.progress(0, text="Inicializando navegador stealth y validando ventana...")
             status_box = st.empty()
 
-            def _ui_progress(done: int, total: int, message: str, last_item: Optional[dict[str, Any]]) -> None:
-                ratio = min(1.0, float(done) / max(1, total))
-                progress_bar.progress(ratio, text=f"[{done}/{total}] {message}")
+            progress_lock = threading.Lock()
+            progress_state = {
+                "done": 0,
+                "total": 1,
+                "message": "Iniciando escaneo...",
+                "updated": False,
+            }
+
+            def _ui_progress(done: int, total: int, message: str, *_args, **_kwargs):
+                with progress_lock:
+                    progress_state["done"] = done
+                    progress_state["total"] = max(1, total)
+                    progress_state["message"] = message
+                    progress_state["updated"] = True
 
             with st.spinner("Extrayendo tarifas en Google Flights..."):
                 with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
@@ -1966,6 +1979,21 @@ def render_tab3_scanner_and_logs() -> None:
                         slot_id=chosen_slot_id,
                         progress_callback=_ui_progress,
                     )
+                    while not future.done():
+                        snapshot = None
+                        with progress_lock:
+                            if progress_state["updated"]:
+                                snapshot = (
+                                    progress_state["done"],
+                                    progress_state["total"],
+                                    progress_state["message"],
+                                )
+                                progress_state["updated"] = False
+                        if snapshot is not None:
+                            done_val, total_val, msg_val = snapshot
+                            ratio = min(1.0, float(done_val) / total_val)
+                            progress_bar.progress(ratio, text=f"[{done_val}/{total_val}] {msg_val}")
+                        time.sleep(0.2)
                     run_summary = future.result()
 
             clear_db_cache()
