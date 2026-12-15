@@ -2362,6 +2362,249 @@ def bench_32_weighted_shard_bin_packing() -> None:
     measure("32. unit_weighted_shard_bin_packing", _weighted_shard_test)
 
 
+def bench_33_flush_shard_skips_stale_deleted_slots() -> None:
+    """Verify flush_shard_results_batch skips deleted date_slots without aborting valid slots."""
+    def _stale_flush_test() -> str:
+        import datetime as _dt
+        import src.db as _db_mod
+
+        existing_slot_ids = {2001, 2002}
+        inserted_snapshots: list[int] = []
+        updated_slots: list[int] = []
+        touched_failed_ids: list[int] = []
+        saw_key_share_lock = False
+        saw_values_insert = False
+        committed = False
+
+        class _FakeCursor:
+            def __init__(self) -> None:
+                self._rows: list[dict[str, int]] = []
+
+            def execute(self, query: Any, params: Any = None) -> None:
+                nonlocal saw_key_share_lock, touched_failed_ids
+                sql = str(query)
+                if "FOR KEY SHARE" in sql and "FROM date_slots" in sql:
+                    saw_key_share_lock = True
+                    ids = [int(x) for x in (params[0] if params else [])]
+                    self._rows = [{"id": sid} for sid in ids if sid in existing_slot_ids]
+                elif "UPDATE date_slots SET last_checked_at" in sql and "ANY(%s)" in sql:
+                    ids = [int(x) for x in (params[1] if params else [])]
+                    for sid in ids:
+                        if sid not in existing_slot_ids:
+                            raise RuntimeError(f"ForeignKeyViolation: missing date_slot {sid}")
+                    touched_failed_ids.extend(ids)
+
+            def executemany(self, query: Any, params_seq: Any) -> None:
+                nonlocal saw_values_insert
+                sql = str(query)
+                if "INSERT INTO price_snapshots" in sql:
+                    if "VALUES (" in sql and "WHERE EXISTS" not in sql:
+                        saw_values_insert = True
+                    for row in params_seq:
+                        sid = int(row[0])
+                        if sid not in existing_slot_ids:
+                            raise RuntimeError(f"ForeignKeyViolation: price_snapshots_date_slot_id_fkey ({sid})")
+                        inserted_snapshots.append(sid)
+                elif "UPDATE date_slots" in sql:
+                    for row in params_seq:
+                        sid = int(row[-1])
+                        if sid not in existing_slot_ids:
+                            raise RuntimeError(f"Missing date_slot {sid}")
+                        updated_slots.append(sid)
+
+            def fetchall(self) -> list[dict[str, int]]:
+                return list(self._rows)
+
+            def __enter__(self) -> "_FakeCursor":
+                return self
+
+            def __exit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> None:
+                return None
+
+        class _FakeConn:
+            def cursor(self, *args: Any, **kwargs: Any) -> _FakeCursor:
+                return _FakeCursor()
+
+            def commit(self) -> None:
+                nonlocal committed
+                committed = True
+
+            def rollback(self) -> None:
+                return None
+
+            def __enter__(self) -> "_FakeConn":
+                return self
+
+            def __exit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> None:
+                return None
+
+        orig_get_conn = _db_mod.get_connection
+        try:
+            _db_mod.get_connection = lambda *a, **kw: _FakeConn()  # type: ignore[assignment]
+            now_ts = _dt.datetime(2026, 4, 10, 12, 0, tzinfo=_dt.timezone.utc)
+            ram_results = [
+                {
+                    "date_slot_id": 1001,
+                    "destination_id": 10,
+                    "scraped_at": now_ts,
+                    "cheapest_tab_price": 12500.0,
+                    "best_tab_price": 13500.0,
+                    "winning_gl": "MX",
+                },
+                {
+                    "date_slot_id": 2001,
+                    "destination_id": 20,
+                    "scraped_at": now_ts,
+                    "cheapest_tab_price": 14500.0,
+                    "best_tab_price": 15200.0,
+                    "winning_gl": "IT",
+                },
+            ]
+            flush_out = flush_shard_results_batch(
+                ram_results=ram_results,
+                batch_started_at=now_ts,
+                failed_slot_ids=[1002, 2002],
+            )
+            assert saw_key_share_lock, "Expected SELECT ... FOR KEY SHARE on date_slots"
+            assert saw_values_insert, "Expected standard INSERT INTO price_snapshots ... VALUES (...)"
+            assert committed, "Expected transaction commit"
+            assert flush_out["skipped_stale"] == 2, f"Expected skipped_stale=2, got {flush_out}"
+            assert flush_out["stale_slot_ids"] == [1001, 1002], f"Unexpected stale_slot_ids: {flush_out}"
+            assert flush_out["snapshots_inserted"] == 1
+            assert flush_out["slots_updated"] == 1
+            assert flush_out["failed_touched"] == 1
+            assert inserted_snapshots == [2001]
+            assert updated_slots == [2001]
+            assert touched_failed_ids == [2002]
+        finally:
+            _db_mod.get_connection = orig_get_conn
+
+        return "Stale deleted slots (1001,1002) skipped; valid slots (2001,2002) flushed atomically"
+
+    measure("33. unit_flush_skips_stale_slots", _stale_flush_test)
+
+
+def bench_34_runner_escalation_skips_duplicate_direct_route() -> None:
+    """Verify runner escalation skips (tier2_direct, direct) when slot already ran on direct."""
+    def _escalation_dedup_test() -> str:
+        import datetime as _dt
+        import src.runner as _runner_mod
+
+        breaker = _runner_mod.ProxyCircuitBreaker(max_consecutive_failures=3)
+        chain_with_t3 = ["socks5://127.0.0.1:40000", None, "http://user:pass@1.2.3.4:8080"]
+        failed_direct = _runner_mod._effective_route_key(None)
+
+        nxt_idx, nxt_ch, ok_adv = _runner_mod._select_next_escalation_channel(
+            channel_chain=chain_with_t3,
+            current_pos=0,
+            breaker=breaker,
+            failed_route=failed_direct,
+        )
+        assert ok_adv and nxt_idx == 2 and nxt_ch == chain_with_t3[2], (
+            f"Expected skip of index 1 (direct) to index 2, got {(nxt_idx, nxt_ch, ok_adv)}"
+        )
+
+        chain_warp_direct_only = ["socks5://127.0.0.1:40000", None]
+        nxt_idx2, nxt_ch2, ok_adv2 = _runner_mod._select_next_escalation_channel(
+            channel_chain=chain_warp_direct_only,
+            current_pos=0,
+            breaker=breaker,
+            failed_route=failed_direct,
+        )
+        assert not ok_adv2 and nxt_ch2 is None, (
+            f"Expected no escalation when only direct remains, got {(nxt_idx2, nxt_ch2, ok_adv2)}"
+        )
+
+        scrape_calls: list[Optional[str]] = []
+        flushed_payloads: list[dict[str, Any]] = []
+
+        class _FakeSession:
+            def __init__(self, proxy_url: Optional[str] = None) -> None:
+                self.proxy_url = proxy_url
+
+            def start(self) -> "_FakeSession":
+                return self
+
+            def reset_for_new_destination(self) -> None:
+                return None
+
+            def close(self) -> None:
+                return None
+
+        def _fake_scrape(**kwargs: Any) -> None:
+            sess = kwargs.get("pooled_session")
+            scrape_calls.append(kwargs.get("proxy_url"))
+            if sess is not None:
+                sess.proxy_url = None
+            return None
+
+        def _fake_fetch_pkg(*args: Any, **kwargs: Any) -> dict[str, Any]:
+            return {
+                "batch_started_at": _dt.datetime(2026, 4, 10, 12, 0, tzinfo=_dt.timezone.utc),
+                "total_active_destinations": 1,
+                "assigned_destinations": [
+                    {"id": 1, "name": "Test Dest", "origin": "MEX", "destination": "MAD", "gl": "MX", "gl_pool": "MX"}
+                ],
+                "due_slots": [
+                    {
+                        "id": 501,
+                        "destination_id": 1,
+                        "destination_name": "Test Dest",
+                        "origin": "MEX",
+                        "destination": "MAD",
+                        "gl": "MX",
+                        "gl_pool": "MX",
+                        "label": "Test Slot",
+                        "outbound_date": "2026-09-01",
+                        "return_date": "2026-09-15",
+                        "google_flights_url": "https://www.google.com/travel/flights?q=test",
+                    }
+                ],
+            }
+
+        def _fake_flush(*, ram_results: Any, batch_started_at: Any, failed_slot_ids: Any = None) -> dict[str, Any]:
+            flushed_payloads.append(
+                {"ram_results": list(ram_results), "failed_slot_ids": list(failed_slot_ids or [])}
+            )
+            return {
+                "snapshots_inserted": 0,
+                "slots_updated": 0,
+                "failed_touched": len(failed_slot_ids or []),
+                "skipped_stale": 0,
+                "stale_slot_ids": [],
+            }
+
+        orig_attrs = {
+            "init_db": _runner_mod.init_db,
+            "fetch_shard_due_work_package": _runner_mod.fetch_shard_due_work_package,
+            "close_db_connection": _runner_mod.close_db_connection,
+            "get_proxy_pool": _runner_mod.get_proxy_pool,
+            "PooledPatchrightSession": _runner_mod.PooledPatchrightSession,
+            "scrape_date_slot_multi_gl": _runner_mod.scrape_date_slot_multi_gl,
+            "flush_shard_results_batch": _runner_mod.flush_shard_results_batch,
+        }
+        try:
+            _runner_mod.init_db = lambda *a, **kw: None  # type: ignore[assignment]
+            _runner_mod.fetch_shard_due_work_package = _fake_fetch_pkg  # type: ignore[assignment]
+            _runner_mod.close_db_connection = lambda *a, **kw: None  # type: ignore[assignment]
+            _runner_mod.get_proxy_pool = lambda *a, **kw: ["socks5://127.0.0.1:40000", None]  # type: ignore[assignment]
+            _runner_mod.PooledPatchrightSession = _FakeSession  # type: ignore[assignment,misc]
+            _runner_mod.scrape_date_slot_multi_gl = _fake_scrape  # type: ignore[assignment]
+            _runner_mod.flush_shard_results_batch = _fake_flush  # type: ignore[assignment]
+
+            summary = _runner_mod.run_sharded_dispatcher(shard_index=0, total_shards=1)
+            assert len(scrape_calls) == 1, f"Expected 1 scrape attempt (no duplicate direct pass), got {scrape_calls}"
+            assert summary["failed"] == 1
+            assert flushed_payloads and flushed_payloads[0]["failed_slot_ids"] == [501]
+        finally:
+            for k, v in orig_attrs.items():
+                setattr(_runner_mod, k, v)
+
+        return "Escalation skips duplicate (tier2_direct, direct) after in-place fallback"
+
+    measure("34. unit_runner_skip_dup_direct_esc", _escalation_dedup_test)
+
+
 def print_summary_table() -> None:
     print("\n" + "=" * 108)
     print(f"{'ACTION':<38} | {'TIME (ms)':>10} | {'SQL':>5} | {'CONNS':>5} | {'STATUS':<6} | {'DETAIL'}")
@@ -2408,6 +2651,8 @@ def main() -> int:
     bench_30_currency_shield_and_line_charts()
     bench_31_bulk_date_lines_parser()
     bench_32_weighted_shard_bin_packing()
+    bench_33_flush_shard_skips_stale_deleted_slots()
+    bench_34_runner_escalation_skips_duplicate_direct_route()
     print_summary_table()
     return 0
 

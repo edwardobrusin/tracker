@@ -30,7 +30,7 @@ import signal
 import sys
 import threading
 import time
-from typing import Any, Callable, Optional
+from typing import Any, Callable, Optional, Sequence
 
 from src.alerts import (
     _is_slot_future_release,
@@ -78,6 +78,28 @@ __all__ = [
     "parse_args",
     "main",
 ]
+
+
+def _effective_route_key(proxy_url: Optional[str]) -> tuple[str, str]:
+    """Return the canonical (tier_name, proxy_label) tuple for a channel."""
+    return (get_proxy_tier(proxy_url), redact_proxy_for_log(proxy_url))
+
+
+def _select_next_escalation_channel(
+    channel_chain: Sequence[Optional[str]],
+    current_pos: int,
+    breaker: ProxyCircuitBreaker,
+    failed_route: Optional[tuple[str, str]] = None,
+) -> tuple[int, Optional[str], bool]:
+    """Select the next available escalation channel whose effective route differs from `failed_route`."""
+    for next_idx in range(current_pos + 1, len(channel_chain)):
+        cand = channel_chain[next_idx]
+        if not breaker.is_available(cand):
+            continue
+        if failed_route is not None and _effective_route_key(cand) == failed_route:
+            continue
+        return next_idx, cand, True
+    return current_pos, None, False
 
 
 class _GracefulShutdown(BaseException):
@@ -262,12 +284,16 @@ def run_sharded_dispatcher(
     ram_results: list[dict[str, Any]] = []
     ram_failed_slot_ids: list[int] = []
 
-    def _advance_channel(current_pos: int) -> tuple[int, Optional[str], bool]:
-        for next_idx in range(current_pos + 1, len(channel_chain)):
-            cand = channel_chain[next_idx]
-            if breaker.is_available(cand):
-                return next_idx, cand, True
-        return current_pos, None, False
+    def _advance_channel(
+        current_pos: int,
+        failed_route: Optional[tuple[str, str]] = None,
+    ) -> tuple[int, Optional[str], bool]:
+        return _select_next_escalation_channel(
+            channel_chain=channel_chain,
+            current_pos=current_pos,
+            breaker=breaker,
+            failed_route=failed_route,
+        )
 
     # ==========================================================================
     # PHASE 2: 100% IN-RAM MULTI-GL SCRAPING (ZERO DB CALLS)
@@ -371,6 +397,10 @@ def run_sharded_dispatcher(
                 except (_GracefulShutdown, KeyboardInterrupt):
                     raise
                 except Exception as slot_exc:
+                    if session is not None and session.proxy_url != current_channel:
+                        breaker.record_failure(current_channel, "proxy_switched_to_direct")
+                        current_channel = session.proxy_url
+                        used_channel = current_channel
                     logger.warning(
                         "[%s] Slot id=%d Multi-GL scrape failed on (%s, %s): %s",
                         date_range_label,
@@ -383,9 +413,9 @@ def run_sharded_dispatcher(
 
                 eff_price = _effective_result_price(scrape_res)
 
-                # If current channel failed to return prices, escalate once to next non-exhausted channel
                 if (scrape_res is None or eff_price is None or eff_price <= 0) and len(channel_chain) > 1:
-                    nxt_idx, nxt_ch, ok_adv = _advance_channel(active_idx)
+                    failed_route = _effective_route_key(used_channel)
+                    nxt_idx, nxt_ch, ok_adv = _advance_channel(active_idx, failed_route=failed_route)
                     if ok_adv:
                         logger.info(
                             "[%s] Escalating slot id=%d from (%s, %s) to (%s, %s).",
@@ -563,15 +593,28 @@ def run_sharded_dispatcher(
                     batch_started_at=batch_started_at,
                     failed_slot_ids=ram_failed_slot_ids,
                 )
-                logger.info(
-                    "[NEON_FLUSH] Batch flushed: snapshots=%d, slots_updated=%d, failed_touched=%d",
-                    flush_stats["snapshots_inserted"],
-                    flush_stats["slots_updated"],
-                    flush_stats["failed_touched"],
-                )
+                skipped_stale = int(flush_stats.get("skipped_stale", 0) or 0)
+                stale_slot_ids = {int(sid) for sid in (flush_stats.get("stale_slot_ids") or [])}
+                if skipped_stale > 0:
+                    logger.info(
+                        "[NEON_FLUSH] Batch flushed: snapshots=%d, slots_updated=%d, failed_touched=%d, skipped_stale=%d",
+                        flush_stats["snapshots_inserted"],
+                        flush_stats["slots_updated"],
+                        flush_stats["failed_touched"],
+                        skipped_stale,
+                    )
+                else:
+                    logger.info(
+                        "[NEON_FLUSH] Batch flushed: snapshots=%d, slots_updated=%d, failed_touched=%d",
+                        flush_stats["snapshots_inserted"],
+                        flush_stats["slots_updated"],
+                        flush_stats["failed_touched"],
+                    )
 
                 results_by_dest: dict[int, list[dict[str, Any]]] = collections.OrderedDict()
                 for item in ram_results:
+                    if int(item["date_slot_id"]) in stale_slot_ids:
+                        continue
                     results_by_dest.setdefault(int(item["destination_id"]), []).append(item)
 
                 sent_alert_batches: list[dict[str, Any]] = []

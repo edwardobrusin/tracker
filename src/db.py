@@ -15,7 +15,7 @@ import sys
 import threading
 import time
 from decimal import Decimal
-from typing import TYPE_CHECKING, Any, Optional, Sequence, cast
+from typing import TYPE_CHECKING, Any, Mapping, Optional, Sequence, cast
 
 if sys.version_info >= (3, 11):
     from typing import LiteralString
@@ -1808,17 +1808,24 @@ def flush_shard_results_batch(
     ram_results: Sequence[dict[str, Any]],
     batch_started_at: datetime.datetime,
     failed_slot_ids: Optional[Sequence[int]] = None,
-) -> dict[str, int]:
+) -> dict[str, Any]:
     """
     Phase 3 atomic batch flush for RAM-buffered scraping:
-      - Inserts all `price_snapshots` (preserving each slot's real `scraped_at` and `winning_gl`)
+      - Locks and filters against currently existing `date_slots` (`FOR KEY SHARE`)
+      - Inserts all valid `price_snapshots` (preserving each slot's real `scraped_at` and `winning_gl`)
       - Updates `date_slots` (`last_checked_at = batch_started_at`, `latest_*`, `last_winning_gl`,
         `all_time_low_price`, `all_time_low_gl`)
-      - Updates `last_checked_at = batch_started_at` on any failed slots so they do not starve the queue.
+      - Updates `last_checked_at = batch_started_at` on any valid failed slots so they do not starve the queue.
     Executes in a single PostgreSQL transaction.
     """
     if not ram_results and not failed_slot_ids:
-        return {"snapshots_inserted": 0, "slots_updated": 0, "failed_touched": 0}
+        return {
+            "snapshots_inserted": 0,
+            "slots_updated": 0,
+            "failed_touched": 0,
+            "skipped_stale": 0,
+            "stale_slot_ids": [],
+        }
 
     if batch_started_at.tzinfo is None:
         batch_ts = batch_started_at.replace(tzinfo=datetime.timezone.utc)
@@ -1871,8 +1878,6 @@ def flush_shard_results_batch(
                 clean_winning_gl,
                 str(item.get("extraction_source") or "patchright_dom")[:30],
                 Jsonb(item.get("raw_top_offers") or []),
-                slot_id,
-                scraped_at,
             )
         )
 
@@ -1900,11 +1905,43 @@ def flush_shard_results_batch(
 
     clean_failed_ids = [int(sid) for sid in (failed_slot_ids or [])]
 
-    def _op() -> dict[str, int]:
+    candidate_slot_ids = sorted(
+        {int(p[0]) for p in snap_params}
+        | {int(p[-1]) for p in slot_params}
+        | set(clean_failed_ids)
+    )
+
+    def _op() -> dict[str, Any]:
         inserted_count = 0
+        active_snap_params = snap_params
+        active_slot_params = slot_params
+        active_failed_ids = clean_failed_ids
+        stale_slot_ids: list[int] = []
+
         with get_connection() as conn:
             with conn.cursor() as cur:
-                if snap_params:
+                if candidate_slot_ids:
+                    cur.execute(
+                        "SELECT id FROM date_slots WHERE id = ANY(%s) FOR KEY SHARE;",
+                        (candidate_slot_ids,),
+                    )
+                    valid_rows = cur.fetchall() or []
+                    valid_slot_ids = {
+                        int(row["id"] if isinstance(row, Mapping) else row[0])
+                        for row in valid_rows
+                    }
+                    stale_slot_ids = [sid for sid in candidate_slot_ids if sid not in valid_slot_ids]
+                    if stale_slot_ids:
+                        logger.warning(
+                            "[NEON_FLUSH] Skipped %d stale date_slot(s) deleted during scraping (ids=%s).",
+                            len(stale_slot_ids),
+                            stale_slot_ids,
+                        )
+                    active_snap_params = [p for p in snap_params if int(p[0]) in valid_slot_ids]
+                    active_slot_params = [p for p in slot_params if int(p[-1]) in valid_slot_ids]
+                    active_failed_ids = [sid for sid in clean_failed_ids if sid in valid_slot_ids]
+
+                if active_snap_params:
                     cur.executemany(
                         """
                         INSERT INTO price_snapshots (
@@ -1916,25 +1953,20 @@ def flush_shard_results_batch(
                             best_origin_airport, best_destination_airport,
                             is_self_transfer, winning_gl, extraction_source, raw_top_offers
                         )
-                        SELECT
-                            %s::integer, %s::integer, %s::timestamptz,
-                            %s::numeric, %s::numeric,
-                            %s::text, %s::text, %s::text, %s::text,
-                            %s::varchar, %s::varchar,
-                            %s::text, %s::text, %s::text,
-                            %s::varchar, %s::varchar,
-                            %s::boolean, %s::varchar, %s::varchar, %s::jsonb
-                        WHERE NOT EXISTS (
-                            SELECT 1
-                            FROM price_snapshots ps
-                            WHERE ps.date_slot_id = %s::integer
-                              AND ps.scraped_at = %s::timestamptz
+                        VALUES (
+                            %s, %s, %s,
+                            %s, %s,
+                            %s, %s, %s, %s,
+                            %s, %s,
+                            %s, %s, %s,
+                            %s, %s,
+                            %s, %s, %s, %s
                         );
                         """,
-                        snap_params,
+                        active_snap_params,
                     )
-                    inserted_count = len(snap_params)
-                if slot_params:
+                    inserted_count = len(active_snap_params)
+                if active_slot_params:
                     cur.executemany(
                         """
                         UPDATE date_slots
@@ -1960,22 +1992,24 @@ def flush_shard_results_batch(
                             END
                         WHERE id = %s;
                         """,
-                        slot_params,
+                        active_slot_params,
                     )
-                if clean_failed_ids:
+                if active_failed_ids:
                     cur.execute(
                         "UPDATE date_slots SET last_checked_at = %s WHERE id = ANY(%s);",
-                        (batch_ts, clean_failed_ids),
+                        (batch_ts, active_failed_ids),
                     )
             conn.commit()
         clear_db_cache()
         return {
             "snapshots_inserted": inserted_count,
-            "slots_updated": len(slot_params),
-            "failed_touched": len(clean_failed_ids),
+            "slots_updated": len(active_slot_params),
+            "failed_touched": len(active_failed_ids),
+            "skipped_stale": len(stale_slot_ids),
+            "stale_slot_ids": stale_slot_ids,
         }
 
-    return cast(dict[str, int], _execute_with_neon_retry("flush_shard_results_batch", _op))
+    return cast(dict[str, Any], _execute_with_neon_retry("flush_shard_results_batch", _op))
 
 
 def touch_slot_checked(date_slot_id: int) -> None:
