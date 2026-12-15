@@ -44,7 +44,12 @@ from src.db import (
     list_destinations,
     record_alert_and_update_slots,
 )
-from src.tfs_builder import CHEAPEST_TFU, format_date_slot_label, normalize_flights_url
+from src.tfs_builder import (
+    CHEAPEST_TFU,
+    format_date_slot_label,
+    normalize_flights_url,
+    resolve_slot_google_flights_url,
+)
 
 logger = logging.getLogger("flightpulse.alerts")
 
@@ -313,7 +318,7 @@ def format_consolidated_destination_digest(
             b_route = f"{b_orig} -&gt; {b_dest}, " if (b_orig and b_dest) else ""
             lines.append(f"Mejor: ${float(b_price):,.0f} {currency} ({b_route}{b_stops}, {b_dur})")
 
-        raw_url = str(slot.get("google_flights_url") or "https://www.google.com/travel/flights").strip()
+        raw_url = resolve_slot_google_flights_url(slot, destination_meta)
         winning_gl = str(
             slot.get("winning_gl")
             or slot.get("last_winning_gl")
@@ -476,7 +481,7 @@ def send_test_digest_alert(destination_id: Optional[int] = None) -> tuple[bool, 
                 "label": s.get("label") or format_date_slot_label(str(s.get("outbound_date", "")), s.get("return_date")),
                 "outbound_date": s.get("outbound_date"),
                 "return_date": s.get("return_date"),
-                "google_flights_url": s.get("google_flights_url") or "https://www.google.com/travel/flights",
+                "google_flights_url": resolve_slot_google_flights_url(s, dest_meta),
                 "winning_gl": str(s.get("last_winning_gl") or dest_meta.get("gl") or DEFAULT_GL).strip().upper(),
                 "cheapest_tab_price": c_price,
                 "cheapest_stops": s.get("latest_stops") or "Directo",

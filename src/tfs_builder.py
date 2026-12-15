@@ -42,6 +42,7 @@ __all__ = [
     "encode_tfs_protobuf",
     "build_google_flights_url",
     "decode_tfs_parameter",
+    "resolve_slot_google_flights_url",
     "normalize_flights_url",
     "normalize_google_flights_url",
     "format_date_slot_label",
@@ -187,6 +188,23 @@ TRIP_TYPE_MAP: dict[str, int] = {
 }
 
 
+def _normalize_hour_bounds(
+    raw_start: Any,
+    raw_end: Any,
+    *,
+    is_legacy_scale: bool,
+    default_start: int = 0,
+    default_end: int = 24,
+) -> tuple[int, int]:
+    start = default_start if raw_start is None else int(raw_start)
+    end = default_end if raw_end is None else int(raw_end)
+    start = max(0, min(23, start))
+    if is_legacy_scale and start == 0 and end == 23:
+        end = 24
+    end = max(start + 1, min(24, end))
+    return start, end
+
+
 @dataclass
 class FilterProfile:
     """
@@ -194,20 +212,21 @@ class FilterProfile:
     and encoded into Google Flights `?tfs=` Protobuf parameters.
     """
 
-    max_stops: Optional[int] = None  # None = Any, 0 = Nonstop, 1 = Max 1 stop, 2 = Max 2 stops
-    airlines: list[str] = field(default_factory=list)  # e.g., ["IB", "AM"]
-    dep_start_hour: int = 0  # 0..23
-    dep_end_hour: int = 23  # 0..23 (23 means no upper bound / end of day)
-    arr_start_hour: int = 0  # 0..23
-    arr_end_hour: int = 23  # 0..23
-    ret_dep_start_hour: int = 0  # 0..23
-    ret_dep_end_hour: int = 23  # 0..23
-    ret_arr_start_hour: int = 0  # 0..23
-    ret_arr_end_hour: int = 23  # 0..23
-    carry_on_bags: int = 0  # 0, 1, or 2
-    seat: str = "economy"  # economy, premium-economy, business, first
-    adults: int = 1  # 1..9
+    max_stops: Optional[int] = None
+    airlines: list[str] = field(default_factory=list)
+    dep_start_hour: int = 0
+    dep_end_hour: int = 24
+    arr_start_hour: int = 0
+    arr_end_hour: int = 24
+    ret_dep_start_hour: int = 0
+    ret_dep_end_hour: int = 24
+    ret_arr_start_hour: int = 0
+    ret_arr_end_hour: int = 24
+    carry_on_bags: int = 0
+    seat: str = "economy"
+    adults: int = 1
     hide_self_transfer: bool = False
+    hour_scale: int = 24
 
     @classmethod
     def from_dict(cls, data: Optional[dict[str, Any]]) -> "FilterProfile":
@@ -237,21 +256,41 @@ class FilterProfile:
                 if str(a).strip() and len(str(a).strip()) >= 2
             ]
 
+        has_24_end = any(
+            data.get(k) == 24
+            for k in ("dep_end_hour", "arr_end_hour", "ret_dep_end_hour", "ret_arr_end_hour")
+        )
+        is_legacy_scale = data.get("hour_scale") != 24 and not has_24_end
+
+        dep_s, dep_e = _normalize_hour_bounds(
+            data.get("dep_start_hour"), data.get("dep_end_hour"), is_legacy_scale=is_legacy_scale
+        )
+        arr_s, arr_e = _normalize_hour_bounds(
+            data.get("arr_start_hour"), data.get("arr_end_hour"), is_legacy_scale=is_legacy_scale
+        )
+        ret_dep_s, ret_dep_e = _normalize_hour_bounds(
+            data.get("ret_dep_start_hour"), data.get("ret_dep_end_hour"), is_legacy_scale=is_legacy_scale
+        )
+        ret_arr_s, ret_arr_e = _normalize_hour_bounds(
+            data.get("ret_arr_start_hour"), data.get("ret_arr_end_hour"), is_legacy_scale=is_legacy_scale
+        )
+
         return cls(
             max_stops=max_stops,
             airlines=airlines,
-            dep_start_hour=int(data.get("dep_start_hour", 0)),
-            dep_end_hour=int(data.get("dep_end_hour", 23)),
-            arr_start_hour=int(data.get("arr_start_hour", 0)),
-            arr_end_hour=int(data.get("arr_end_hour", 23)),
-            ret_dep_start_hour=int(data.get("ret_dep_start_hour", data.get("dep_start_hour", 0))),
-            ret_dep_end_hour=int(data.get("ret_dep_end_hour", data.get("dep_end_hour", 23))),
-            ret_arr_start_hour=int(data.get("ret_arr_start_hour", data.get("arr_start_hour", 0))),
-            ret_arr_end_hour=int(data.get("ret_arr_end_hour", data.get("arr_end_hour", 23))),
+            dep_start_hour=dep_s,
+            dep_end_hour=dep_e,
+            arr_start_hour=arr_s,
+            arr_end_hour=arr_e,
+            ret_dep_start_hour=ret_dep_s,
+            ret_dep_end_hour=ret_dep_e,
+            ret_arr_start_hour=ret_arr_s,
+            ret_arr_end_hour=ret_arr_e,
             carry_on_bags=max(0, int(data.get("carry_on_bags", 0))),
             seat=str(data.get("seat", "economy")).strip().lower(),
             adults=max(1, min(9, int(data.get("adults", 1)))),
             hide_self_transfer=bool(data.get("hide_self_transfer", False)),
+            hour_scale=24,
         )
 
     def to_dict(self) -> dict[str, Any]:
@@ -316,9 +355,9 @@ def _encode_flight_slice_message(
     max_stops: Optional[int] = None,
     airlines: Optional[Sequence[str]] = None,
     dep_start_hour: int = 0,
-    dep_end_hour: int = 23,
+    dep_end_hour: int = 24,
     arr_start_hour: int = 0,
-    arr_end_hour: int = 23,
+    arr_end_hour: int = 24,
 ) -> bytes:
     """
     Encode a single FlightSlice (outbound or return leg) message supporting N:M airports:
@@ -326,9 +365,9 @@ def _encode_flight_slice_message(
       field 5 (varint, optional): max_stops (0=Nonstop, 1=Max 1 stop, 2=Max 2 stops)
       field 6 (string, repeated): allowed IATA airline codes
       field 8 (varint, optional): earliest departure hour (0..23)
-      field 9 (varint, optional): latest departure hour (1..24)
+      field 9 (varint, optional): latest departure hour inclusive (0..23, i.e. end_hour - 1)
       field 10 (varint, optional): earliest arrival hour (0..23)
-      field 11 (varint, optional): latest arrival hour (1..24)
+      field 11 (varint, optional): latest arrival hour inclusive (0..23, i.e. end_hour - 1)
       field 13 (message, repeated): origin Airport(s) (tag 0x6a repeated per origin IATA)
       field 14 (message, repeated): destination Airport(s) (tag 0x72 repeated per destination IATA)
     """
@@ -347,23 +386,20 @@ def _encode_flight_slice_message(
             if cleaned:
                 buf.extend(_encode_string_field(6, cleaned))
 
-    # Departure hour window (only encode when constrained away from full day 0..23)
-    if 0 < dep_start_hour <= 23 or 0 <= dep_end_hour < 23:
-        buf.extend(_encode_varint_field(8, max(0, min(23, int(dep_start_hour)))))
-        upper_dep = int(dep_end_hour) + 1 if int(dep_end_hour) < 23 else 24
-        buf.extend(_encode_varint_field(9, max(1, min(24, upper_dep))))
+    dep_s = max(0, min(23, int(dep_start_hour)))
+    dep_e = max(dep_s + 1, min(24, int(dep_end_hour)))
+    arr_s = max(0, min(23, int(arr_start_hour)))
+    arr_e = max(arr_s + 1, min(24, int(arr_end_hour)))
 
-    # Arrival hour window (only encode when constrained away from full day 0..23)
-    if 0 < arr_start_hour <= 23 or 0 <= arr_end_hour < 23:
-        buf.extend(_encode_varint_field(10, max(0, min(23, int(arr_start_hour)))))
-        upper_arr = int(arr_end_hour) + 1 if int(arr_end_hour) < 23 else 24
-        buf.extend(_encode_varint_field(11, max(1, min(24, upper_arr))))
+    if dep_s > 0 or dep_e < 24 or arr_s > 0 or arr_e < 24:
+        buf.extend(_encode_varint_field(8, dep_s))
+        buf.extend(_encode_varint_field(9, dep_e - 1))
+        buf.extend(_encode_varint_field(10, arr_s))
+        buf.extend(_encode_varint_field(11, arr_e - 1))
 
-    # Emit repeated field 13 (0x6a) for each origin airport
     for orig_iata in origin_list:
         buf.extend(_encode_bytes_field(13, _encode_airport_message(orig_iata)))
 
-    # Emit repeated field 14 (0x72) for each destination airport
     for dest_iata in destination_list:
         buf.extend(_encode_bytes_field(14, _encode_airport_message(dest_iata)))
 
@@ -568,6 +604,7 @@ def decode_tfs_parameter(tfs_b64: str) -> dict[str, Any]:
         "trip_type": "round-trip",
         "max_stops": None,
         "airlines": [],
+        "slices": [],
     }
     if not tfs_b64:
         return result
@@ -602,6 +639,10 @@ def decode_tfs_parameter(tfs_b64: str) -> dict[str, Any]:
                 "destinations": [],
                 "max_stops": None,
                 "airlines": [],
+                "earliest_departure_hour": None,
+                "latest_departure_hour": None,
+                "earliest_arrival_hour": None,
+                "latest_arrival_hour": None,
             }
             sub_fields = _parse_protobuf_fields(val)
             for s_num, s_wire, s_val in sub_fields:
@@ -618,6 +659,14 @@ def decode_tfs_parameter(tfs_b64: str) -> dict[str, Any]:
                     code = s_val.decode("utf-8", errors="ignore").strip().upper()
                     if 2 <= len(code) <= 3:
                         slice_info["airlines"].append(code)
+                elif s_num == 8 and s_wire == 0:
+                    slice_info["earliest_departure_hour"] = int(s_val)
+                elif s_num == 9 and s_wire == 0:
+                    slice_info["latest_departure_hour"] = int(s_val)
+                elif s_num == 10 and s_wire == 0:
+                    slice_info["earliest_arrival_hour"] = int(s_val)
+                elif s_num == 11 and s_wire == 0:
+                    slice_info["latest_arrival_hour"] = int(s_val)
                 elif s_num in (13, 14) and s_wire == 2 and isinstance(s_val, bytes):
                     ap_fields = _parse_protobuf_fields(s_val)
                     for ap_num, ap_wire, ap_val in ap_fields:
@@ -651,6 +700,7 @@ def decode_tfs_parameter(tfs_b64: str) -> dict[str, Any]:
         result["destination"] = ",".join(destinations_list) if destinations_list else None
         result["max_stops"] = first.get("max_stops")
         result["airlines"] = first.get("airlines") or []
+        result["slices"] = slices
         if len(slices) >= 2 and slices[1].get("date"):
             result["return_date"] = slices[1].get("date")
             result["trip_type"] = explicit_trip_type or "round-trip"
@@ -658,6 +708,66 @@ def decode_tfs_parameter(tfs_b64: str) -> dict[str, Any]:
             result["trip_type"] = explicit_trip_type or "one-way"
 
     return result
+
+
+def resolve_slot_google_flights_url(
+    slot: dict[str, Any],
+    destination_meta: Optional[dict[str, Any]] = None,
+) -> str:
+    """
+    Return an up-to-date Google Flights URL for `slot`. When `filter_config` is present
+    and the existing URL's `?tfs=` matches the slot's corridor and dates, regenerates
+    the `?tfs=` using `FilterProfile` so legacy stored URLs stay synchronized with fixes.
+    """
+    raw_url = str(slot.get("google_flights_url") or "").strip()
+    meta = destination_meta or {}
+    filter_cfg = slot.get("filter_config") if slot.get("filter_config") is not None else meta.get("filter_config")
+    origin = slot.get("origin") or meta.get("origin")
+    dest = slot.get("destination_code") or slot.get("destination") or meta.get("destination") or meta.get("destination_code")
+    out_d = str(slot.get("outbound_date") or "").strip()
+    ret_d = str(slot.get("return_date") or "").strip() or None
+
+    if not (filter_cfg and origin and dest and out_d):
+        return raw_url or "https://www.google.com/travel/flights"
+
+    if raw_url:
+        qs = parse_qs(urlparse(raw_url).query)
+        tfs_token = qs.get("tfs", [""])[0]
+        if not tfs_token:
+            return raw_url
+        decoded = decode_tfs_parameter(tfs_token)
+        if decoded.get("outbound_date") != out_d or decoded.get("return_date") != ret_d:
+            return raw_url
+        try:
+            exp_orig = set(parse_iata_list(origin, expand_metro=True))
+            exp_dest = set(parse_iata_list(dest, expand_metro=True))
+        except ValueError:
+            return raw_url
+        if set(decoded.get("origins") or []) != exp_orig or set(decoded.get("destinations") or []) != exp_dest:
+            return raw_url
+        curr = (qs.get("curr", [None])[0] or slot.get("currency") or meta.get("currency") or DEFAULT_CURRENCY).strip().upper()
+        gl = (qs.get("gl", [None])[0] or slot.get("gl") or meta.get("gl") or DEFAULT_GL).strip().upper()
+        hl = (qs.get("hl", [None])[0] or slot.get("hl") or meta.get("hl") or DEFAULT_HL).strip().lower()
+        tfu = (qs.get("tfu", [None])[0] or BEST_TFU).strip()
+    else:
+        curr = str(slot.get("currency") or meta.get("currency") or DEFAULT_CURRENCY).strip().upper()
+        gl = str(slot.get("gl") or meta.get("gl") or DEFAULT_GL).strip().upper()
+        hl = str(slot.get("hl") or meta.get("hl") or DEFAULT_HL).strip().lower()
+        tfu = BEST_TFU
+
+    trip_type = str(slot.get("trip_type") or meta.get("trip_type") or ("round-trip" if ret_d else "one-way")).strip()
+    return build_google_flights_url(
+        origin=origin,
+        destination=dest,
+        outbound_date=out_d,
+        return_date=ret_d,
+        trip_type=trip_type,
+        filter_profile=filter_cfg,
+        curr=curr,
+        gl=gl,
+        hl=hl,
+        tfu=tfu,
+    )
 
 
 def normalize_google_flights_url(

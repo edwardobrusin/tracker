@@ -2213,6 +2213,9 @@ def scrape_via_fast_flights_fallback(
         return_date = decoded.get("return_date")
         trip_type = decoded.get("trip_type", "round-trip")
         max_stops = decoded.get("max_stops")
+        slices = decoded.get("slices") or []
+        out_slice = slices[0] if len(slices) >= 1 else {}
+        ret_slice = slices[1] if len(slices) >= 2 else {}
 
         if not (origin and destination and outbound_date):
             return None
@@ -2223,6 +2226,10 @@ def scrape_via_fast_flights_fallback(
                 from_airport=origin,
                 to_airport=destination,
                 max_stops=max_stops,
+                earliest_departure_hour=out_slice.get("earliest_departure_hour"),
+                latest_departure_hour=out_slice.get("latest_departure_hour"),
+                earliest_arrival_hour=out_slice.get("earliest_arrival_hour"),
+                latest_arrival_hour=out_slice.get("latest_arrival_hour"),
             )
         ]
         if trip_type == "round-trip" and return_date:
@@ -2232,6 +2239,10 @@ def scrape_via_fast_flights_fallback(
                     from_airport=destination,
                     to_airport=origin,
                     max_stops=max_stops,
+                    earliest_departure_hour=ret_slice.get("earliest_departure_hour"),
+                    latest_departure_hour=ret_slice.get("latest_departure_hour"),
+                    earliest_arrival_hour=ret_slice.get("earliest_arrival_hour"),
+                    latest_arrival_hour=ret_slice.get("latest_arrival_hour"),
                 )
             )
 

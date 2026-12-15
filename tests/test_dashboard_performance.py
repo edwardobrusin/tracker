@@ -2605,6 +2605,128 @@ def bench_34_runner_escalation_skips_duplicate_direct_route() -> None:
     measure("34. unit_runner_skip_dup_direct_esc", _escalation_dedup_test)
 
 
+def bench_35_tfs_time_windows_and_regreso_ui() -> None:
+    """Verify tfs protobuf time-window wire encoding, edge cases, and Regreso UI labels."""
+    def _tfs_time_test() -> str:
+        from src.tfs_builder import resolve_slot_google_flights_url
+
+        def _decode_slices(tfs_b64: str) -> list[list[tuple[int, int, Any]]]:
+            pad = "=" * ((4 - len(tfs_b64) % 4) % 4)
+            raw = base64.urlsafe_b64decode(tfs_b64 + pad)
+            top = _parse_protobuf_fields(raw)
+            return [_parse_protobuf_fields(val) for fnum, wt, val in top if fnum == 3 and wt == 2]
+
+        def _time_fields(slice_fields: list[tuple[int, int, Any]]) -> dict[int, tuple[int, int]]:
+            return {fnum: (wt, int(val)) for fnum, wt, val in slice_fields if fnum in (8, 9, 10, 11)}
+
+        # 1. Outbound 17..21 (Salida) + Return 8..14 (Regreso)
+        prof_both = FilterProfile(
+            dep_start_hour=17,
+            dep_end_hour=21,
+            ret_dep_start_hour=8,
+            ret_dep_end_hour=14,
+        )
+        tfs_both = encode_tfs_protobuf("MEX", "GUA", "2027-02-10", "2027-02-17", "round-trip", prof_both)
+        slices_both = _decode_slices(tfs_both)
+        assert len(slices_both) == 2
+        assert _time_fields(slices_both[0]) == {8: (0, 17), 9: (0, 20), 10: (0, 0), 11: (0, 23)}
+        assert _time_fields(slices_both[1]) == {8: (0, 8), 9: (0, 13), 10: (0, 0), 11: (0, 23)}
+
+        # 2. Full range 0..24 emits no time fields
+        tfs_full = encode_tfs_protobuf("MEX", "GUA", "2027-02-10", "2027-02-17", "round-trip", FilterProfile())
+        slices_full = _decode_slices(tfs_full)
+        assert len(slices_full) == 2
+        assert _time_fields(slices_full[0]) == {}
+        assert _time_fields(slices_full[1]) == {}
+
+        # 3. Lower bound only (17..24) on outbound only
+        tfs_low = encode_tfs_protobuf(
+            "MEX", "GUA", "2027-02-10", "2027-02-17", "round-trip",
+            FilterProfile(dep_start_hour=17, dep_end_hour=24),
+        )
+        slices_low = _decode_slices(tfs_low)
+        assert _time_fields(slices_low[0]) == {8: (0, 17), 9: (0, 23), 10: (0, 0), 11: (0, 23)}
+        assert _time_fields(slices_low[1]) == {}
+
+        # 4. Upper bound only (0..14)
+        tfs_high = encode_tfs_protobuf(
+            "MEX", "GUA", "2027-02-10", "2027-02-17", "round-trip",
+            FilterProfile(dep_start_hour=0, dep_end_hour=14),
+        )
+        slices_high = _decode_slices(tfs_high)
+        assert _time_fields(slices_high[0]) == {8: (0, 0), 9: (0, 13), 10: (0, 0), 11: (0, 23)}
+        assert _time_fields(slices_high[1]) == {}
+
+        # 5. Upper bound 23 (17..23) -> field 9 = 22
+        tfs_23 = encode_tfs_protobuf(
+            "MEX", "GUA", "2027-02-10", "2027-02-17", "round-trip",
+            FilterProfile(dep_start_hour=17, dep_end_hour=23),
+        )
+        slices_23 = _decode_slices(tfs_23)
+        assert _time_fields(slices_23[0]) == {8: (0, 17), 9: (0, 22), 10: (0, 0), 11: (0, 23)}
+
+        # 6. One-way ignores ret_dep_* cleanly
+        tfs_ow = encode_tfs_protobuf(
+            "MEX", "GUA", "2027-02-10", None, "one-way",
+            FilterProfile(dep_start_hour=17, dep_end_hour=21, ret_dep_start_hour=8, ret_dep_end_hour=14),
+        )
+        slices_ow = _decode_slices(tfs_ow)
+        assert len(slices_ow) == 1
+        assert _time_fields(slices_ow[0]) == {8: (0, 17), 9: (0, 20), 10: (0, 0), 11: (0, 23)}
+
+        # 7. Backwards compatibility for legacy 0..23 DB rows & partial dict independence
+        legacy_unfiltered = FilterProfile.from_dict(
+            {"dep_start_hour": 0, "dep_end_hour": 23, "ret_dep_start_hour": 0, "ret_dep_end_hour": 23}
+        )
+        assert (legacy_unfiltered.dep_start_hour, legacy_unfiltered.dep_end_hour) == (0, 24)
+        assert (legacy_unfiltered.ret_dep_start_hour, legacy_unfiltered.ret_dep_end_hour) == (0, 24)
+
+        partial_dep = FilterProfile.from_dict({"dep_start_hour": 17, "dep_end_hour": 21})
+        assert (partial_dep.dep_start_hour, partial_dep.dep_end_hour) == (17, 21)
+        assert (partial_dep.ret_dep_start_hour, partial_dep.ret_dep_end_hour) == (0, 24)
+
+        # 8. resolve_slot_google_flights_url refreshes stale URLs and preserves test stubs
+        stale_url = build_google_flights_url("MEX", "GUA", "2027-02-10", "2027-02-17", "round-trip")
+        refreshed_url = resolve_slot_google_flights_url(
+            {
+                "origin": "MEX",
+                "destination_code": "GUA",
+                "outbound_date": "2027-02-10",
+                "return_date": "2027-02-17",
+                "google_flights_url": stale_url,
+                "filter_config": prof_both.to_dict(),
+            }
+        )
+        assert refreshed_url != stale_url
+        assert "tfs=" in refreshed_url
+        stub_url = "https://www.google.com/travel/flights?tfs=abc&hl=es"
+        assert (
+            resolve_slot_google_flights_url(
+                {
+                    "origin": "MEX",
+                    "destination_code": "GUA",
+                    "outbound_date": "2027-02-10",
+                    "return_date": "2027-02-17",
+                    "google_flights_url": stub_url,
+                    "filter_config": prof_both.to_dict(),
+                }
+            )
+            == stub_url
+        )
+
+        # 9. Verify app.py uses Regreso instead of Llegada for the return filter
+        app_src = (ROOT_DIR / "app.py").read_text(encoding="utf-8")
+        assert '"Hora de llegada"' not in app_src, "app.py must not label return filter as Hora de llegada"
+        assert '"Hora de regreso"' in app_src, "app.py must label return filter as Hora de regreso"
+        assert "Regreso:" in app_src, "app.py banner must display Regreso pill"
+        assert "ret_dep_start_hour=ret_dep_window[0]" in app_src
+        assert "ret_dep_end_hour=ret_dep_window[1]" in app_src
+
+        return "Protobuf 8/9/10/11 + 0..24 edges + legacy compat + Regreso UI OK"
+
+    measure("35. unit_tfs_time_windows_regreso", _tfs_time_test)
+
+
 def print_summary_table() -> None:
     print("\n" + "=" * 108)
     print(f"{'ACTION':<38} | {'TIME (ms)':>10} | {'SQL':>5} | {'CONNS':>5} | {'STATUS':<6} | {'DETAIL'}")
@@ -2653,6 +2775,7 @@ def main() -> int:
     bench_32_weighted_shard_bin_packing()
     bench_33_flush_shard_skips_stale_deleted_slots()
     bench_34_runner_escalation_skips_duplicate_direct_route()
+    bench_35_tfs_time_windows_and_regreso_ui()
     print_summary_table()
     return 0
 

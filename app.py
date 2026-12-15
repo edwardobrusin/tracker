@@ -75,6 +75,7 @@ from src.tfs_builder import (
     parse_bulk_date_lines,
     parse_iata_list,
     parse_pasted_urls,
+    resolve_slot_google_flights_url,
 )
 
 st.set_page_config(
@@ -421,7 +422,17 @@ def render_tab1_matrix_explorer() -> None:
         )
         airlines_txt = ", ".join(f_cfg.airlines) if f_cfg.airlines else "Todas las aerolíneas"
         bags_txt = f"{f_cfg.carry_on_bags} maleta(s)" if f_cfg.carry_on_bags > 0 else "Sin filtro equipaje"
-        hours_txt = f"{f_cfg.dep_start_hour:02d}:00–{f_cfg.dep_end_hour:02d}:59"
+        dep_hours_txt = f"{f_cfg.dep_start_hour:02d}:00–{f_cfg.dep_end_hour:02d}:00"
+        ret_hours_txt = f"{f_cfg.ret_dep_start_hour:02d}:00–{f_cfg.ret_dep_end_hour:02d}:00"
+        is_round_trip_banner = (
+            str(selected_dest.get("trip_type") or "round-trip").strip().lower()
+            not in ("one-way", "one_way", "oneway")
+        )
+        ret_pill_html = (
+            f'<span class="status-pill-sky">Regreso: {ret_hours_txt}</span>'
+            if is_round_trip_banner
+            else ""
+        )
 
         orig_badges_html = " ".join(
             f'<span class="corridor-iata">{code.strip()}</span>'
@@ -453,7 +464,8 @@ def render_tab1_matrix_explorer() -> None:
                 <div>
                     <span class="status-pill-sky">{stops_txt}</span>
                     <span class="status-pill-sky">{bags_txt}</span>
-                    <span class="status-pill-sky">Salida: {hours_txt}</span>
+                    <span class="status-pill-sky">Salida: {dep_hours_txt}</span>
+                    {ret_pill_html}
                     <span class="status-pill-sky">{airlines_txt}</span>
                 </div>
             </div>
@@ -536,7 +548,7 @@ def render_tab1_matrix_explorer() -> None:
             dur_str = "—"
 
         slot_winning_gl = str(s.get("last_winning_gl") or s.get("gl") or DEFAULT_GL).strip().upper()
-        raw_slot_url = str(s.get("google_flights_url") or "https://www.google.com/travel/flights").strip()
+        raw_slot_url = resolve_slot_google_flights_url(s)
         try:
             dynamic_booking_url = normalize_flights_url(raw_slot_url, tfu=CHEAPEST_TFU, gl=slot_winning_gl)
         except Exception:
@@ -985,9 +997,9 @@ def render_tab2_destination_and_generator() -> None:
             or existing_cfg.adults != 1
             or existing_cfg.hide_self_transfer
             or existing_cfg.dep_start_hour != 0
-            or existing_cfg.dep_end_hour != 23
-            or existing_cfg.arr_start_hour != 0
-            or existing_cfg.arr_end_hour != 23
+            or existing_cfg.dep_end_hour != 24
+            or existing_cfg.ret_dep_start_hour != 0
+            or existing_cfg.ret_dep_end_hour != 24
         )
     )
 
@@ -1147,17 +1159,19 @@ def render_tab2_destination_and_generator() -> None:
                 dep_window = st.slider(
                     "Hora de salida",
                     min_value=0,
-                    max_value=23,
+                    max_value=24,
                     value=(existing_cfg.dep_start_hour, existing_cfg.dep_end_hour),
+                    help="Horario de salida del tramo de ida (00:00 a 24:00).",
                     key=f"dest_dep_{key_suffix}",
                 )
             with h2:
-                arr_window = st.slider(
-                    "Hora de llegada",
+                ret_dep_window = st.slider(
+                    "Hora de regreso",
                     min_value=0,
-                    max_value=23,
-                    value=(existing_cfg.arr_start_hour, existing_cfg.arr_end_hour),
-                    key=f"dest_arr_{key_suffix}",
+                    max_value=24,
+                    value=(existing_cfg.ret_dep_start_hour, existing_cfg.ret_dep_end_hour),
+                    help="Horario de salida del tramo de regreso en viajes redondos (se ignora en solo ida).",
+                    key=f"dest_ret_dep_{key_suffix}",
                 )
             with h3:
                 custom_iata_str = st.text_input(
@@ -1213,16 +1227,17 @@ def render_tab2_destination_and_generator() -> None:
                         airlines=merged_airlines,
                         dep_start_hour=dep_window[0],
                         dep_end_hour=dep_window[1],
-                        arr_start_hour=arr_window[0],
-                        arr_end_hour=arr_window[1],
-                        ret_dep_start_hour=dep_window[0],
-                        ret_dep_end_hour=dep_window[1],
-                        ret_arr_start_hour=arr_window[0],
-                        ret_arr_end_hour=arr_window[1],
+                        arr_start_hour=0,
+                        arr_end_hour=24,
+                        ret_dep_start_hour=ret_dep_window[0],
+                        ret_dep_end_hour=ret_dep_window[1],
+                        ret_arr_start_hour=0,
+                        ret_arr_end_hour=24,
                         carry_on_bags=carry_on_val,
                         seat=seat_val,
                         adults=int(adults_val),
                         hide_self_transfer=hide_self_transfer_val,
+                        hour_scale=24,
                     )
 
                     try:

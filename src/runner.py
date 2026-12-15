@@ -68,6 +68,7 @@ from src.scraper import (
     _is_quota_or_auth_error,
     scrape_date_slot_multi_gl,
 )
+from src.tfs_builder import resolve_slot_google_flights_url
 
 logger = logging.getLogger("flightpulse.runner")
 
@@ -368,7 +369,7 @@ def run_sharded_dispatcher(
             for slot_idx, slot in enumerate(dest_slots):
                 s_id = int(slot["id"])
                 s_label = slot.get("label") or f"{slot.get('outbound_date')} -> {slot.get('return_date')}"
-                url = str(slot["google_flights_url"])
+                url = resolve_slot_google_flights_url(slot, dest_meta)
                 date_range_label = f"{slot.get('outbound_date')} -> {slot.get('return_date') or 'OW'}"
 
                 if progress_callback:
