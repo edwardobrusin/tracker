@@ -11,8 +11,10 @@ from __future__ import annotations
 
 import base64
 import datetime
+import json
 import os
 import sys
+import tempfile
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -47,7 +49,13 @@ from src.config import (
     sanitize_log_text,
 )
 from src.ds1_parser import FlightOffer
-from src.runner import ProxyCircuitBreaker, assign_destinations_to_shard, run_sharded_dispatcher
+from src.runner import (
+    ProxyCircuitBreaker,
+    assign_destinations_to_shard,
+    compute_dynamic_shard_plan,
+    run_sharded_dispatcher,
+    write_shard_plan_github_output,
+)
 from src.scraper import (
     PooledPatchrightSession,
     SlotScrapeResult,
@@ -2727,6 +2735,107 @@ def bench_35_tfs_time_windows_and_regreso_ui() -> None:
     measure("35. unit_tfs_time_windows_regreso", _tfs_time_test)
 
 
+def bench_36_dynamic_shard_plan_and_github_output() -> None:
+    """Verify dynamic weight-based shard planning, caps, overrides, bin-packing coverage, and GITHUB_OUTPUT."""
+    def _dynamic_shard_test() -> str:
+        empty_plan = compute_dynamic_shard_plan([])
+        assert empty_plan["total_shards"] == 0
+        assert empty_plan["matrix"] == []
+        assert empty_plan["active_dests"] == 0
+        assert empty_plan["total_due_slots"] == 0
+
+        zero_due_plan = compute_dynamic_shard_plan([
+            ({"id": 1, "active_slot_count": 10, "gl_pool": "MX,IT,DE"}, []),
+        ])
+        assert zero_due_plan["total_shards"] == 0
+        assert zero_due_plan["matrix"] == []
+
+        heavy_dest = {
+            "id": 101,
+            "name": "Heavy_3x5_5GL",
+            "active_slot_count": 10,
+            "gl_pool": "MX,IT,DE,ES,US",
+            "origin_airports": ["MEX", "NLU", "TLC"],
+            "destination_airports": ["NRT", "HND", "KIX", "ITM", "NGO"],
+        }
+        assert estimate_destination_shard_weight(heavy_dest) == 132.5
+        single_heavy_plan = compute_dynamic_shard_plan([(heavy_dest, [{"id": i} for i in range(10)])])
+        assert single_heavy_plan["total_shards"] == 1
+        assert single_heavy_plan["matrix"] == [0]
+        assert single_heavy_plan["total_weight"] == 132.5
+
+        dests_24 = [
+            {
+                "id": 200 + i,
+                "active_slot_count": 15,
+                "gl_pool": "MX,IT,DE",
+                "origin": "MEX",
+                "destination": "MAD",
+            }
+            for i in range(23)
+        ] + [
+            {
+                "id": 223,
+                "active_slot_count": 83,
+                "gl": "MX",
+                "origin": "MEX",
+                "destination": "CUN",
+            }
+        ]
+        dests_24_with_slots = [(d, [{"id": j} for j in range(d["active_slot_count"])]) for d in dests_24]
+        plan_24 = compute_dynamic_shard_plan(dests_24_with_slots, target_weight=110.0, max_shards=12)
+        assert plan_24["total_weight"] == 1118.0
+        assert plan_24["total_shards"] == 11
+        assert plan_24["matrix"] == list(range(11))
+
+        extreme_dests = [
+            (
+                {
+                    "id": 300 + i,
+                    "active_slot_count": 50,
+                    "gl_pool": "MX,IT,DE,ES",
+                    "origin": "MEX",
+                    "destination": "MAD",
+                },
+                [{"id": j} for j in range(50)],
+            )
+            for i in range(30)
+        ]
+        extreme_plan = compute_dynamic_shard_plan(extreme_dests, target_weight=110.0, max_shards=12)
+        assert extreme_plan["total_weight"] >= 5000.0
+        assert extreme_plan["total_shards"] == 12
+        assert extreme_plan["matrix"] == list(range(12))
+
+        override_5 = compute_dynamic_shard_plan(dests_24_with_slots, max_shards=12, total_shards_override=5)
+        assert override_5["total_shards"] == 5
+        assert override_5["matrix"] == [0, 1, 2, 3, 4]
+
+        override_20 = compute_dynamic_shard_plan(dests_24_with_slots, max_shards=12, total_shards_override=20)
+        assert override_20["total_shards"] == 12
+        assert override_20["matrix"] == list(range(12))
+
+        shards = partition_destinations_into_shards(dests_24, total_shards=plan_24["total_shards"])
+        shard_ids = [[int(d["id"]) for d in bucket] for bucket in shards]
+        flat_ids = [did for bucket in shard_ids for did in bucket]
+        assert len(flat_ids) == len(dests_24)
+        assert len(set(flat_ids)) == len(dests_24)
+        assert set(flat_ids) == {int(d["id"]) for d in dests_24}
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            out_file = os.path.join(tmpdir, "github_output.txt")
+            write_shard_plan_github_output(plan_24, out_file)
+            with open(out_file, "r", encoding="utf-8") as fh:
+                content = fh.read()
+            kv = dict(line.split("=", 1) for line in content.strip().splitlines())
+            assert kv["total_shards"] == "11"
+            assert kv["matrix"] == "[0,1,2,3,4,5,6,7,8,9,10]"
+            assert json.loads(kv["matrix"]) == list(range(11))
+
+        return "empty=0, single_heavy=1, 24dests=11, extreme=12, overrides=5/12, github_output OK"
+
+    measure("36. unit_dynamic_shard_plan_and_output", _dynamic_shard_test)
+
+
 def print_summary_table() -> None:
     print("\n" + "=" * 108)
     print(f"{'ACTION':<38} | {'TIME (ms)':>10} | {'SQL':>5} | {'CONNS':>5} | {'STATUS':<6} | {'DETAIL'}")
@@ -2776,6 +2885,7 @@ def main() -> int:
     bench_33_flush_shard_skips_stale_deleted_slots()
     bench_34_runner_escalation_skips_duplicate_direct_route()
     bench_35_tfs_time_windows_and_regreso_ui()
+    bench_36_dynamic_shard_plan_and_github_output()
     print_summary_table()
     return 0
 

@@ -13,19 +13,63 @@ on:
         required: false
         default: false
         type: boolean
+      total_shards_override:
+        description: 'Override shard count (0 = auto by weight)'
+        required: false
+        default: '0'
+        type: string
 
 concurrency:
   group: flight-tracker-scanner
   cancel-in-progress: false
 
 jobs:
-  scan-flight-matrix:
+  plan-shards:
     runs-on: ubuntu-latest
-    timeout-minutes: 55
+    timeout-minutes: 5
+    outputs:
+      total_shards: ${{ steps.plan.outputs.total_shards }}
+      matrix: ${{ steps.plan.outputs.matrix }}
+      total_weight: ${{ steps.plan.outputs.total_weight }}
+      total_due_slots: ${{ steps.plan.outputs.total_due_slots }}
+
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          cache: 'pip'
+
+      - name: Install Python Dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+
+      - name: Compute Dynamic Shard Plan
+        id: plan
+        env:
+          DATABASE_URL: ${{ secrets.DATABASE_URL }}
+        run: |
+          MAX_SLOTS="${{ inputs.max_slots || '500' }}"
+          OVERRIDE="${{ inputs.total_shards_override || '0' }}"
+          FORCE_FLAG=""
+          if [ "${{ inputs.force_all }}" = "true" ]; then
+            FORCE_FLAG="--force-all"
+          fi
+          python -m src.runner --plan-shards --target-weight 110 --max-shards 12 --max-slots "$MAX_SLOTS" --total-shards-override "$OVERRIDE" $FORCE_FLAG
+
+  scan-flight-matrix:
+    needs: plan-shards
+    if: ${{ needs.plan-shards.outputs.total_shards != '0' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
-        shard: [0, 1, 2, 3, 4, 5]
+        shard: ${{ fromJson(needs.plan-shards.outputs.matrix) }}
 
     steps:
       - name: Checkout Repository
@@ -60,7 +104,7 @@ jobs:
           command -v google-chrome >/dev/null 2>&1 || patchright install chrome || patchright install chromium
 
       - name: Start Cloudflare WARP SOCKS5 Proxy (with Direct Fallback)
-        timeout-minutes: 4
+        timeout-minutes: 2
         continue-on-error: true
         run: |
           curl -fsSL https://pkg.cloudflareclient.com/pubkey.gpg | sudo gpg --yes --dearmor --output /usr/share/keyrings/cloudflare-warp-archive-keyring.gpg
@@ -73,7 +117,7 @@ jobs:
           sleep 3
           ss -tlnp | grep 40000 || echo "WARP proxy not listening on 40000; runner will automatically fall back to direct connection."
 
-      - name: Execute Shard ${{ matrix.shard }}/6 Multi-GL RAM-Buffered Scanner
+      - name: Execute Shard ${{ matrix.shard }}/${{ needs.plan-shards.outputs.total_shards }} Multi-GL RAM-Buffered Scanner
         env:
           DATABASE_URL: ${{ secrets.DATABASE_URL }}
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
@@ -87,4 +131,4 @@ jobs:
           if [ "${{ inputs.force_all }}" = "true" ]; then
             FORCE_FLAG="--force-all"
           fi
-          xvfb-run --auto-servernum --server-args="-screen 0 1920x1080x24" python -m src.runner --shard-index ${{ matrix.shard }} --total-shards 6 --max-slots $MAX_SLOTS $FORCE_FLAG
+          xvfb-run --auto-servernum --server-args="-screen 0 1920x1080x24" python -m src.runner --shard-index ${{ matrix.shard }} --total-shards ${{ needs.plan-shards.outputs.total_shards }} --max-slots $MAX_SLOTS $FORCE_FLAG

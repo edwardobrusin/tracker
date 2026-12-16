@@ -24,7 +24,10 @@ from __future__ import annotations
 import argparse
 import collections
 import datetime
+import json
 import logging
+import math
+import os
 import random
 import signal
 import sys
@@ -75,6 +78,8 @@ logger = logging.getLogger("flightpulse.runner")
 __all__ = [
     "ProxyCircuitBreaker",
     "assign_destinations_to_shard",
+    "compute_dynamic_shard_plan",
+    "write_shard_plan_github_output",
     "run_sharded_dispatcher",
     "parse_args",
     "main",
@@ -702,6 +707,134 @@ def run_sharded_dispatcher(
     }
 
 
+def compute_dynamic_shard_plan(
+    destinations_with_slots: Sequence[Any],
+    target_weight: float = 110.0,
+    max_shards: int = 12,
+    total_shards_override: int = 0,
+) -> dict[str, Any]:
+    """
+    Compute a deterministic shard count and matrix from active destinations with due slots
+    using `estimate_destination_shard_weight`.
+    """
+    active: list[tuple[dict[str, Any], Sequence[Any]]] = []
+    for item in destinations_with_slots:
+        if isinstance(item, dict):
+            dest = item
+            slots = item.get("due_slots") if item.get("due_slots") is not None else (item.get("slots") or [])
+        else:
+            dest, slots = item
+        if slots and len(slots) > 0:
+            active.append((dest, slots))
+
+    active_dests = len(active)
+    total_due_slots = sum(len(slots) for _, slots in active)
+    if active_dests == 0 or total_due_slots == 0:
+        return {
+            "total_shards": 0,
+            "matrix": [],
+            "total_weight": 0.0,
+            "total_due_slots": 0,
+            "active_dests": 0,
+        }
+
+    weights: list[float] = []
+    for dest, slots in active:
+        has_slot_count = any(
+            dest.get(key) is not None
+            for key in ("active_slot_count", "active_in_window_slots", "active_slots", "slot_count")
+        )
+        dest_for_weight = dest if has_slot_count else {**dest, "active_slot_count": len(slots)}
+        weights.append(float(estimate_destination_shard_weight(dest_for_weight)))
+
+    total_weight = round(sum(weights), 2)
+    max_shards_int = max(1, int(max_shards))
+    override_int = int(total_shards_override)
+
+    if override_int > 0:
+        total_shards = max(1, min(override_int, max_shards_int, active_dests))
+    else:
+        raw = math.ceil(total_weight / max(float(target_weight), 1.0))
+        total_shards = max(1, min(max_shards_int, active_dests, raw))
+
+    return {
+        "total_shards": total_shards,
+        "matrix": list(range(total_shards)),
+        "total_weight": total_weight,
+        "total_due_slots": total_due_slots,
+        "active_dests": active_dests,
+    }
+
+
+def write_shard_plan_github_output(plan: dict[str, Any], output_path: str) -> None:
+    """Append shard plan outputs to a GitHub Actions GITHUB_OUTPUT file."""
+    if not output_path:
+        return
+    matrix_json = json.dumps(plan["matrix"], separators=(",", ":"))
+    lines = [
+        f"total_shards={plan['total_shards']}\n",
+        f"matrix={matrix_json}\n",
+        f"total_weight={plan['total_weight']}\n",
+        f"total_due_slots={plan['total_due_slots']}\n",
+        f"active_dests={plan['active_dests']}\n",
+    ]
+    with open(output_path, "a", encoding="utf-8") as fh:
+        fh.writelines(lines)
+
+
+def plan_dynamic_shards(
+    max_slots: int = MAX_SLOTS_PER_RUN,
+    force_all: bool = False,
+    destination_id: Optional[int] = None,
+    slot_id: Optional[int] = None,
+    target_weight: float = 110.0,
+    max_shards: int = 12,
+    total_shards_override: int = 0,
+    github_output: str = "",
+) -> dict[str, Any]:
+    """Read Phase 1 due work from Neon, close DB immediately, and compute the dynamic shard plan."""
+    init_db()
+    work_pkg = fetch_shard_due_work_package(
+        shard_index=0,
+        total_shards=1,
+        force_all=force_all,
+        max_slots=max_slots,
+        due_grace_minutes=DUE_GRACE_MINUTES,
+        destination_id=destination_id,
+        slot_id=slot_id,
+    )
+    close_db_connection()
+
+    slots_by_dest: dict[int, list[dict[str, Any]]] = collections.defaultdict(list)
+    for slot in work_pkg.get("due_slots") or []:
+        slots_by_dest[int(slot["destination_id"])].append(slot)
+
+    destinations_with_slots = [
+        (dest, slots_by_dest.get(int(dest["id"]), []))
+        for dest in (work_pkg.get("all_active_destinations") or [])
+    ]
+    plan = compute_dynamic_shard_plan(
+        destinations_with_slots,
+        target_weight=target_weight,
+        max_shards=max_shards,
+        total_shards_override=total_shards_override,
+    )
+
+    output_path = github_output or os.environ.get("GITHUB_OUTPUT", "")
+    if output_path:
+        write_shard_plan_github_output(plan, output_path)
+
+    logger.info(
+        "[SHARD_PLAN] total_shards=%d | active_dests=%d | due_slots=%d | total_weight=%.2f",
+        plan["total_shards"],
+        plan["active_dests"],
+        plan["total_due_slots"],
+        plan["total_weight"],
+    )
+    print(json.dumps(plan, separators=(",", ":")))
+    return plan
+
+
 def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description="FlightPulse Matrix v5.0 — 6-Shard Multi-GL RAM-Buffered Queue Dispatcher"
@@ -751,6 +884,35 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
         action="store_true",
         help="Initialize PostgreSQL tables/indexes and exit without scraping",
     )
+    parser.add_argument(
+        "--plan-shards",
+        action="store_true",
+        help="Compute dynamic shard plan from due slots and exit without scraping",
+    )
+    parser.add_argument(
+        "--target-weight",
+        type=float,
+        default=110.0,
+        help="Target shard weight for dynamic planning (default: 110.0)",
+    )
+    parser.add_argument(
+        "--max-shards",
+        type=int,
+        default=12,
+        help="Maximum shard count cap for dynamic planning (default: 12)",
+    )
+    parser.add_argument(
+        "--total-shards-override",
+        type=int,
+        default=0,
+        help="Manual shard count override when > 0 (default: 0 = auto)",
+    )
+    parser.add_argument(
+        "--github-output",
+        type=str,
+        default="",
+        help="Optional output file path (defaults to GITHUB_OUTPUT env var)",
+    )
     return parser.parse_args(argv)
 
 
@@ -759,6 +921,18 @@ def main(argv: Optional[list[str]] = None) -> int:
     if args.init_db_only:
         init_db()
         close_db_connection()
+        return 0
+    if args.plan_shards:
+        plan_dynamic_shards(
+            max_slots=args.max_slots,
+            force_all=args.force_all,
+            destination_id=args.destination_id,
+            slot_id=args.slot_id,
+            target_weight=args.target_weight,
+            max_shards=args.max_shards,
+            total_shards_override=args.total_shards_override,
+            github_output=args.github_output,
+        )
         return 0
 
     summary = run_sharded_dispatcher(
