@@ -3207,6 +3207,50 @@ def bench_38_runner_destination_circuit_breaker() -> None:
     measure("38. unit_runner_dest_circuit_breaker", _dest_circuit_breaker_test)
 
 
+def bench_39_scraper_early_price_stability() -> None:
+    """Verify PriceStabilityTracker enforces min floor, hint bound, and 4s/3-hit stability window."""
+    def _early_stability_test() -> str:
+        from src.scraper import PriceStabilityTracker
+
+        # Case 1: Falling price ($6,400 at t=5s -> $5,111 at t=7s) resets counter; no exit at t=9s, exits at t=11.5s
+        t1 = PriceStabilityTracker(start_ts=0.0, min_elapsed_s=7.0, stable_window_s=4.0, min_stable_hits=3)
+        assert t1.record(now=5.0, cheapest_price=6400.0, tab_hint_price=6400.0, offer_count=8) is False
+        assert t1.record(now=7.0, cheapest_price=5111.0, tab_hint_price=5111.0, offer_count=10) is False
+        assert t1.stable_hits == 1 and t1.stable_since == 7.0
+        assert t1.record(now=9.0, cheapest_price=5111.0, tab_hint_price=5111.0, offer_count=10) is False
+        assert t1.stable_hits == 2
+        assert t1.record(now=11.5, cheapest_price=5111.0, tab_hint_price=5111.0, offer_count=10) is True
+        assert t1.stable_hits == 3
+
+        # Case 2: tab_hint cheaper than list ($6,200 vs hint $5,111) never triggers until cheapest <= tab_hint
+        t2 = PriceStabilityTracker(start_ts=0.0, min_elapsed_s=7.0, stable_window_s=4.0, min_stable_hits=3)
+        for ts in (2.0, 4.0, 6.0, 8.0, 10.0):
+            assert t2.record(now=ts, cheapest_price=6200.0, tab_hint_price=5111.0, offer_count=12) is False
+        assert t2.stable_hits == 0 and t2.stable_since is None
+        assert t2.record(now=10.5, cheapest_price=5111.0, tab_hint_price=5111.0, offer_count=14) is False
+        assert t2.record(now=12.5, cheapest_price=5111.0, tab_hint_price=5111.0, offer_count=14) is False
+        assert t2.record(now=14.6, cheapest_price=5111.0, tab_hint_price=5111.0, offer_count=14) is True
+
+        # Case 3: No offers or zero/None price never triggers early exit
+        t3 = PriceStabilityTracker(start_ts=0.0, min_elapsed_s=7.0, stable_window_s=4.0, min_stable_hits=3)
+        for ts in (5.0, 7.0, 9.0, 11.0):
+            assert t3.record(now=ts, cheapest_price=0.0, tab_hint_price=5111.0, offer_count=5) is False
+            assert t3.record(now=ts, cheapest_price=5111.0, tab_hint_price=5111.0, offer_count=0) is False
+            assert t3.record(now=ts, cheapest_price=None, tab_hint_price=None, offer_count=0) is False
+
+        # Case 4: Below min_elapsed_s=7.0s (identical samples at t=2, 4, 6s) waits until >= 7.0s
+        t4 = PriceStabilityTracker(start_ts=0.0, min_elapsed_s=7.0, stable_window_s=4.0, min_stable_hits=3)
+        assert t4.record(now=2.0, cheapest_price=5111.0, tab_hint_price=5111.0, offer_count=10) is False
+        assert t4.record(now=4.0, cheapest_price=5111.0, tab_hint_price=5111.0, offer_count=10) is False
+        assert t4.record(now=6.0, cheapest_price=5111.0, tab_hint_price=5111.0, offer_count=10) is False
+        assert t4.stable_hits == 3
+        assert t4.record(now=7.2, cheapest_price=5111.0, tab_hint_price=5111.0, offer_count=10) is True
+
+        return "Cases 1-4 (reset, tab_hint guard, zero/empty, 7.0s floor) OK"
+
+    measure("39. unit_scraper_early_stability", _early_stability_test)
+
+
 def print_summary_table() -> None:
     print("\n" + "=" * 108)
     print(f"{'ACTION':<38} | {'TIME (ms)':>10} | {'SQL':>5} | {'CONNS':>5} | {'STATUS':<6} | {'DETAIL'}")
@@ -3259,6 +3303,7 @@ def main() -> int:
     bench_36_dynamic_shard_plan_and_github_output()
     bench_37_runner_soft_budget_and_signal_flush()
     bench_38_runner_destination_circuit_breaker()
+    bench_39_scraper_early_price_stability()
     print_summary_table()
     return 0
 

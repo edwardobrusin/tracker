@@ -303,6 +303,76 @@ def evaluate_direct_cheapest_state(
     return False, "waiting_confirm_stability"
 
 
+@dataclass
+class PriceStabilityTracker:
+    """
+    Early-exit stability tracker for direct Cheapest loader waits.
+    Requires `elapsed >= min_elapsed_s`, `offer_count >= 1`, `cheapest_price > 0`,
+    `cheapest_price <= tab_hint_price` when `tab_hint_price > 0`, and at least
+    `min_stable_hits` consecutive identical `(cheapest_price, tab_hint_price)`
+    samples spanning `>= stable_window_s`.
+    """
+
+    start_ts: float = 0.0
+    min_elapsed_s: float = 7.0
+    stable_window_s: float = 4.0
+    min_stable_hits: int = 3
+    stable_since: Optional[float] = None
+    stable_hits: int = 0
+    last_key: Optional[tuple[float, Optional[float]]] = None
+
+    def reset(self) -> None:
+        self.stable_since = None
+        self.stable_hits = 0
+        self.last_key = None
+
+    def record(
+        self,
+        now: float,
+        cheapest_price: Optional[float],
+        tab_hint_price: Optional[float],
+        offer_count: int,
+    ) -> bool:
+        if (
+            cheapest_price is None
+            or isinstance(cheapest_price, bool)
+            or cheapest_price <= 0
+            or offer_count < 1
+        ):
+            self.reset()
+            return False
+
+        cheapest_val = round(float(cheapest_price), 2)
+        hint_val: Optional[float] = None
+        if (
+            tab_hint_price is not None
+            and not isinstance(tab_hint_price, bool)
+            and tab_hint_price > 0
+        ):
+            hint_val = round(float(tab_hint_price), 2)
+            if cheapest_val > hint_val:
+                self.reset()
+                return False
+
+        key = (cheapest_val, hint_val)
+        if self.last_key != key:
+            self.last_key = key
+            self.stable_since = now
+            self.stable_hits = 1
+        else:
+            self.stable_hits += 1
+
+        if self.stable_since is None:
+            return False
+
+        elapsed = now - self.start_ts
+        return (
+            elapsed >= self.min_elapsed_s
+            and self.stable_hits >= self.min_stable_hits
+            and (now - self.stable_since) >= self.stable_window_s
+        )
+
+
 def _extract_dom_min_from_samples(
     card_samples: list[dict[str, Any]],
     expected_currency: Optional[str] = None,
@@ -934,11 +1004,19 @@ class PooledPatchrightSession:
         last_tab_hint: Optional[float] = None
         last_active_loaders = 0
         final_status = "direct_cheapest_timeout"
+        stability_tracker = PriceStabilityTracker(
+            start_ts=t_wait_start,
+            min_elapsed_s=7.0,
+            stable_window_s=4.0,
+            min_stable_hits=3,
+        )
+        last_stability_sample_ts: Optional[float] = None
 
         while True:
             probe = self._probe_direct_cheapest_state(page)
-            wait_elapsed = time.perf_counter() - t_wait_start
-            goto_elapsed = time.perf_counter() - t_goto
+            now = time.perf_counter()
+            wait_elapsed = now - t_wait_start
+            goto_elapsed = now - t_goto
 
             tab_found = bool(probe.get("tabFound"))
             aria_selected = bool(probe.get("ariaSelected"))
@@ -958,6 +1036,8 @@ class PooledPatchrightSession:
                         tab_clicks += 1
                         confirm_reads = 0
                         prev_confirm_min = None
+                        stability_tracker.reset()
+                        last_stability_sample_ts = None
                         page.wait_for_timeout(400)
                         continue
                 except Exception as click_exc:
@@ -1010,7 +1090,8 @@ class PooledPatchrightSession:
                 confirm_reads = 0
                 prev_confirm_min = None
 
-            at_deadline = time.perf_counter() >= hard_deadline
+            no_cheaper = bool(probe.get("noCheaper"))
+            at_deadline = now >= hard_deadline
             should_exit, status_reason = evaluate_direct_cheapest_state(
                 aria_selected=effective_aria_selected,
                 active_loaders=active_loaders,
@@ -1019,9 +1100,30 @@ class PooledPatchrightSession:
                 dom_min_price=dom_min_price,
                 prev_dom_min_price=prev_confirm_min,
                 confirm_reads=confirm_reads,
-                no_cheaper_notice=bool(probe.get("noCheaper")),
+                no_cheaper_notice=no_cheaper,
                 at_deadline=at_deadline,
             )
+            if should_exit and status_reason != "direct_cheapest_timeout":
+                final_status = status_reason
+                break
+
+            if (
+                wait_elapsed >= 5.0
+                and effective_aria_selected
+                and not no_cheaper
+                and (last_stability_sample_ts is None or (now - last_stability_sample_ts) >= 1.5)
+            ):
+                last_stability_sample_ts = now
+                effective_hint = hp if (hp is not None and hp > 0) else last_tab_hint
+                if stability_tracker.record(
+                    now=now,
+                    cheapest_price=dom_min_price,
+                    tab_hint_price=effective_hint,
+                    offer_count=cards_count,
+                ):
+                    final_status = "direct_cheapest_stable_early"
+                    break
+
             if should_exit:
                 final_status = status_reason
                 break
