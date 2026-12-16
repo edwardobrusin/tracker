@@ -114,8 +114,29 @@ jobs:
           sudo warp-cli --accept-tos mode proxy || true
           sudo warp-cli --accept-tos proxy port 40000 || true
           sudo warp-cli --accept-tos connect || true
-          sleep 3
-          ss -tlnp | grep 40000 || echo "WARP proxy not listening on 40000; runner will automatically fall back to direct connection."
+          WARP_OK=0
+          for attempt in 1 2 3; do
+            for _ in 1 2 3; do
+              ss -tlnp 2>/dev/null | grep -q ':40000' && break
+              sleep 1
+            done
+            if ss -tlnp 2>/dev/null | grep -q ':40000' && curl -fsS --max-time 8 --socks5-hostname 127.0.0.1:40000 https://www.cloudflare.com/cdn-cgi/trace | grep -q "warp=on"; then
+              WARP_OK=1
+              echo "WARP SOCKS5 tunnel verified (warp=on) on attempt ${attempt}."
+              break
+            fi
+            echo "WARP tunnel check attempt ${attempt}/3 failed."
+            if [ "${attempt}" -lt 3 ]; then
+              sudo warp-cli --accept-tos disconnect || true
+              sleep 2
+              sudo warp-cli --accept-tos connect || true
+              sleep 3
+            fi
+          done
+          if [ "${WARP_OK}" -ne 1 ]; then
+            echo "WARP failed to establish a verified tunnel after 3 attempts; disconnecting so runner falls back to direct."
+            sudo warp-cli --accept-tos disconnect || true
+          fi
 
       - name: Execute Shard ${{ matrix.shard }}/${{ needs.plan-shards.outputs.total_shards }} Multi-GL RAM-Buffered Scanner
         env:

@@ -23,6 +23,8 @@ from __future__ import annotations
 import logging
 import random
 import re
+import shutil
+import subprocess
 import time
 from dataclasses import asdict, dataclass, field
 from typing import Any, Optional, Sequence
@@ -92,6 +94,7 @@ class SlotScrapeResult:
     gl: Optional[str] = None
     winning_gl: Optional[str] = None
     raw_top_offers: list[dict[str, Any]] = field(default_factory=list)
+    stability_telemetry: Optional[str] = None
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -603,6 +606,101 @@ def _is_proxy_or_tunnel_error(exc: Exception) -> bool:
     return any(m in msg for m in markers)
 
 
+def classify_scrape_failure_reason(
+    final_url: str = "",
+    title: str = "",
+    error: Optional[BaseException | str] = None,
+    cards_count: int = 0,
+) -> str:
+    """Classify a failed scrape attempt into a concise diagnostic reason tag."""
+    url_l = (final_url or "").lower()
+    title_l = (title or "").lower()
+    err_str = str(error or "").lower() if error is not None else ""
+    err_type = type(error).__name__ if isinstance(error, BaseException) else ""
+
+    if (
+        "/sorry/" in url_l
+        or "sorry.google" in url_l
+        or "unusual traffic" in title_l
+        or "captcha" in title_l
+        or "recaptcha" in title_l
+    ):
+        return "captcha_sorry"
+    if (
+        "consent.google" in url_l
+        or "before you continue" in title_l
+        or "antes de ir a" in title_l
+    ):
+        return "consent_wall"
+    if error is not None:
+        if "timeout" in err_type.lower() or "timeout" in err_str or "timed out" in err_str:
+            return "nav_timeout"
+        return err_type or "exception"
+    if cards_count == 0:
+        return "empty_dom"
+    return "empty_dom"
+
+
+def _refresh_warp_tunnel(timeout_s: float = 15.0) -> bool:
+    """
+    Attempt to refresh the local Cloudflare WARP SOCKS5 tunnel via `warp-cli`.
+    Returns False immediately if `warp-cli` is not installed (e.g. Windows local).
+    """
+    if shutil.which("warp-cli") is None:
+        return False
+
+    deadline = time.monotonic() + max(5.0, float(timeout_s))
+    try:
+        subprocess.run(
+            ["warp-cli", "--accept-tos", "disconnect"],
+            capture_output=True,
+            text=True,
+            timeout=5.0,
+            check=False,
+        )
+        time.sleep(2.0)
+        subprocess.run(
+            ["warp-cli", "--accept-tos", "connect"],
+            capture_output=True,
+            text=True,
+            timeout=8.0,
+            check=False,
+        )
+    except Exception:
+        return False
+
+    has_curl = shutil.which("curl") is not None
+    while time.monotonic() < deadline:
+        if has_curl:
+            try:
+                proc = subprocess.run(
+                    [
+                        "curl",
+                        "-fsS",
+                        "--max-time",
+                        "5",
+                        "--socks5-hostname",
+                        "127.0.0.1:40000",
+                        "https://www.cloudflare.com/cdn-cgi/trace",
+                    ],
+                    capture_output=True,
+                    text=True,
+                    timeout=6.0,
+                    check=False,
+                )
+                if proc.returncode == 0 and "warp=on" in (proc.stdout or ""):
+                    return True
+            except Exception:
+                pass
+        else:
+            from src.config import is_proxy_reachable
+
+            if is_proxy_reachable("socks5://127.0.0.1:40000", timeout=1.5):
+                return True
+        time.sleep(1.0)
+    return False
+
+
 class PooledPatchrightSession:
     """
     Pooled `patchright` Chrome session bound to a single proxy (or direct connection).
@@ -615,6 +713,12 @@ class PooledPatchrightSession:
         self._pw: Any = None
         self._browser: Any = None
         self._context: Any = None
+        self._warp_reconnect_attempts: int = 0
+        self._last_warp_reconnect_ts: float = 0.0
+        self._max_warp_reconnects: int = 2
+        self._warp_reconnect_cooldown_s: float = 120.0
+        self._last_diag: dict[str, str] = {}
+        self._last_stability_telemetry: Optional[str] = None
 
     def _launch_browser_and_context(self) -> None:
         """Launch Chromium/Chrome and bind a fresh stealth context with route blocking."""
@@ -697,12 +801,7 @@ class PooledPatchrightSession:
         self._context.add_cookies(GOOGLE_CONSENT_COOKIES)
         self._context.route("**/*", self._handle_route)
 
-    def _switch_to_direct_in_place(self) -> None:
-        """Close a failing proxy browser and re-open one reusable direct browser on this session."""
-        logger.warning(
-            "Proxy %s failed or was blocked; switching pooled browser session in-place to direct connection.",
-            redact_proxy_for_log(self.proxy_url),
-        )
+    def _close_browser_and_context(self) -> None:
         for resource in (self._context, self._browser):
             if resource is not None:
                 try:
@@ -711,6 +810,39 @@ class PooledPatchrightSession:
                     pass
         self._context = None
         self._browser = None
+
+    def _try_refresh_warp_in_place(self) -> bool:
+        """
+        Refresh the local WARP tunnel and relaunch the browser on `warp` if within
+        per-session reconnect limits and cooldown.
+        """
+        if redact_proxy_for_log(self.proxy_url) != "warp":
+            return False
+        if self._warp_reconnect_attempts >= self._max_warp_reconnects:
+            return False
+        now_m = time.monotonic()
+        if (
+            self._last_warp_reconnect_ts > 0.0
+            and (now_m - self._last_warp_reconnect_ts) < self._warp_reconnect_cooldown_s
+        ):
+            return False
+
+        self._warp_reconnect_attempts += 1
+        self._last_warp_reconnect_ts = now_m
+        if not _refresh_warp_tunnel(timeout_s=15.0):
+            return False
+
+        self._close_browser_and_context()
+        self._launch_browser_and_context()
+        return True
+
+    def _switch_to_direct_in_place(self) -> None:
+        """Close a failing proxy browser and re-open one reusable direct browser on this session."""
+        logger.warning(
+            "Proxy %s failed or was blocked; switching pooled browser session in-place to direct connection.",
+            redact_proxy_for_log(self.proxy_url),
+        )
+        self._close_browser_and_context()
         self.proxy_url = None
         self._launch_browser_and_context()
 
@@ -1011,6 +1143,8 @@ class PooledPatchrightSession:
             min_stable_hits=3,
         )
         last_stability_sample_ts: Optional[float] = None
+        stab_reason = "not_sampled"
+        self._last_stability_telemetry = None
 
         while True:
             probe = self._probe_direct_cheapest_state(page)
@@ -1107,22 +1241,36 @@ class PooledPatchrightSession:
                 final_status = status_reason
                 break
 
-            if (
-                wait_elapsed >= 5.0
-                and effective_aria_selected
-                and not no_cheaper
-                and (last_stability_sample_ts is None or (now - last_stability_sample_ts) >= 1.5)
-            ):
-                last_stability_sample_ts = now
-                effective_hint = hp if (hp is not None and hp > 0) else last_tab_hint
-                if stability_tracker.record(
-                    now=now,
-                    cheapest_price=dom_min_price,
-                    tab_hint_price=effective_hint,
-                    offer_count=cards_count,
-                ):
-                    final_status = "direct_cheapest_stable_early"
-                    break
+            if wait_elapsed >= 5.0:
+                if not effective_aria_selected:
+                    stab_reason = "no_cheapest_tab"
+                elif no_cheaper:
+                    stab_reason = "no_cheaper"
+                elif last_stability_sample_ts is None or (now - last_stability_sample_ts) >= 1.5:
+                    last_stability_sample_ts = now
+                    effective_hint = hp if (hp is not None and hp > 0) else last_tab_hint
+                    if stability_tracker.record(
+                        now=now,
+                        cheapest_price=dom_min_price,
+                        tab_hint_price=effective_hint,
+                        offer_count=cards_count,
+                    ):
+                        final_status = "direct_cheapest_stable_early"
+                        break
+                    if dom_min_price is None or dom_min_price <= 0:
+                        stab_reason = "no_dom_price"
+                    elif cards_count < 1:
+                        stab_reason = "no_offers"
+                    elif (
+                        effective_hint is not None
+                        and effective_hint > 0
+                        and round(float(dom_min_price), 2) > round(float(effective_hint), 2)
+                    ):
+                        stab_reason = "tab_hint_lower"
+                    elif stability_tracker.stable_hits <= 1:
+                        stab_reason = "price_changed"
+                    else:
+                        stab_reason = "waiting_window"
 
             if should_exit:
                 final_status = status_reason
@@ -1130,6 +1278,9 @@ class PooledPatchrightSession:
 
             wait_ms = 500 if status_reason == "waiting_confirm_stability" else 400
             page.wait_for_timeout(wait_ms)
+
+        if final_status == "direct_cheapest_timeout":
+            self._last_stability_telemetry = f"{stability_tracker.stable_hits}/{stab_reason}"
 
         loaders_time_s = round(time.perf_counter() - t_goto, 2)
         return final_status, last_tab_hint, last_active_loaders, tab_clicks, loaders_time_s
@@ -1232,6 +1383,12 @@ class PooledPatchrightSession:
         expected_origins, expected_destinations = _extract_expected_corridor_iatas(target_url)
         expected_curr = (parsed_qs.get("curr", [DEFAULT_CURRENCY])[0] or DEFAULT_CURRENCY).strip().upper()
         gl_eff = (parsed_qs.get("gl", [DEFAULT_GL])[0] or DEFAULT_GL).strip().upper()
+        self._last_diag = {
+            "final_url": target_url,
+            "title": "",
+            "reason": "",
+            "via": redact_proxy_for_log(self.proxy_url),
+        }
 
         page = self._context.new_page()
         page.set_default_timeout(15000)
@@ -1435,8 +1592,55 @@ class PooledPatchrightSession:
                         gl=gl_eff,
                         winning_gl=gl_eff,
                         raw_top_offers=consolidated["top_3_dicts"],
+                        stability_telemetry=(
+                            self._last_stability_telemetry
+                            if cheapest_tab_status == "direct_cheapest_timeout"
+                            else None
+                        ),
                     )
+        except Exception as exc:
+            diag_url = target_url
+            diag_title = ""
+            try:
+                diag_url = page.url or target_url
+            except Exception:
+                pass
+            try:
+                diag_title = page.title() or ""
+            except Exception:
+                pass
+            self._last_diag = {
+                "final_url": diag_url,
+                "title": diag_title,
+                "reason": classify_scrape_failure_reason(diag_url, diag_title, error=exc),
+                "via": redact_proxy_for_log(self.proxy_url),
+            }
+            raise
         finally:
+            if result_out is None and not self._last_diag.get("reason"):
+                diag_url = target_url
+                diag_title = ""
+                diag_cards = 0
+                try:
+                    diag_url = page.url or target_url
+                except Exception:
+                    pass
+                try:
+                    diag_title = page.title() or ""
+                except Exception:
+                    pass
+                try:
+                    diag_cards = page.locator("li.pIav2d").count()
+                except Exception:
+                    pass
+                self._last_diag = {
+                    "final_url": diag_url,
+                    "title": diag_title,
+                    "reason": classify_scrape_failure_reason(
+                        diag_url, diag_title, error=None, cards_count=diag_cards
+                    ),
+                    "via": redact_proxy_for_log(self.proxy_url),
+                }
             self._active_expected_currency = None
             try:
                 page.close()
@@ -2055,6 +2259,16 @@ class PooledPatchrightSession:
             return self._scrape_slot_once(url, gl=gl)
         except Exception as exc:
             if self.proxy_url is not None and _is_proxy_or_tunnel_error(exc):
+                if self._try_refresh_warp_in_place():
+                    logger.warning(
+                        "WARP proxy failed (%s); refreshed tunnel and retrying on warp.",
+                        sanitize_log_text(exc),
+                    )
+                    try:
+                        return self._scrape_slot_once(url, gl=gl)
+                    except Exception as retry_exc:
+                        if not _is_proxy_or_tunnel_error(retry_exc):
+                            raise
                 self._switch_to_direct_in_place()
                 res = self._scrape_slot_once(url, gl=gl)
                 if res:
@@ -2483,6 +2697,7 @@ def scrape_date_slot(
     own_session = False
     active_proxy: Optional[str] = session_to_use.proxy_url if session_to_use is not None else proxy_url
     proxy_failed = False
+    init_diag: dict[str, str] = {}
 
     if session_to_use is None:
         try:
@@ -2496,6 +2711,12 @@ def scrape_date_slot(
                 redact_proxy_for_log(active_proxy),
                 sanitize_log_text(init_exc),
             )
+            init_diag = {
+                "final_url": target_url,
+                "title": "",
+                "reason": classify_scrape_failure_reason(target_url, "", error=init_exc),
+                "via": redact_proxy_for_log(active_proxy),
+            }
             if active_proxy is not None and _is_proxy_or_tunnel_error(init_exc):
                 proxy_failed = True
                 active_proxy = None
@@ -2509,8 +2730,13 @@ def scrape_date_slot(
                 if browser_result and browser_result.cheapest_tab_price > 0:
                     elapsed = time.perf_counter() - start_ts
                     loaders_t = browser_result.loaders_time_s if browser_result.loaders_time_s is not None else elapsed
+                    stab_suffix = (
+                        f", stab={browser_result.stability_telemetry}"
+                        if browser_result.stability_telemetry
+                        else ""
+                    )
                     logger.info(
-                        "%sgl=%s, status=%s, loaders_time_s=%.2f, Cheapest=$%s (%s), Best=$%s, tab_hint=%s, clicks=%d, via=%s",
+                        "%sgl=%s, status=%s, loaders_time_s=%.2f, Cheapest=$%s (%s), Best=$%s, tab_hint=%s, clicks=%d, via=%s%s",
                         slot_tag,
                         browser_result.gl or gl_eff,
                         browser_result.cheapest_tab_status or "N/A",
@@ -2521,11 +2747,12 @@ def scrape_date_slot(
                         _fmt_hint(browser_result.tab_hint_price),
                         browser_result.tab_clicks,
                         redact_proxy_for_log(active_proxy),
+                        stab_suffix,
                     )
                     return browser_result
             except Exception as browser_exc:
                 logger.warning(
-                    "%sPatchright browser extraction on %s encountered error (%s); trying direct fallback.",
+                    "%sPatchright browser extraction on %s encountered error (%s); trying recovery.",
                     slot_tag,
                     redact_proxy_for_log(session_to_use.proxy_url),
                     sanitize_log_text(browser_exc),
@@ -2533,6 +2760,42 @@ def scrape_date_slot(
                 if session_to_use.proxy_url is not None and _is_proxy_or_tunnel_error(browser_exc):
                     proxy_failed = True
                     active_proxy = None
+
+            # Tier 2A: Refresh WARP tunnel once before downgrading permanently to direct
+            if session_to_use.proxy_url is not None and redact_proxy_for_log(session_to_use.proxy_url) == "warp":
+                try:
+                    if session_to_use._try_refresh_warp_in_place():
+                        logger.warning(
+                            "%sWARP yielded no offers or errored; refreshed WARP tunnel and retrying on warp.",
+                            slot_tag,
+                        )
+                        warp_res = session_to_use._scrape_slot_once(target_url, gl=gl_eff)
+                        active_proxy = session_to_use.proxy_url
+                        if warp_res and warp_res.cheapest_tab_price > 0:
+                            elapsed = time.perf_counter() - start_ts
+                            loaders_t = warp_res.loaders_time_s if warp_res.loaders_time_s is not None else elapsed
+                            stab_suffix = (
+                                f", stab={warp_res.stability_telemetry}"
+                                if warp_res.stability_telemetry
+                                else ""
+                            )
+                            logger.info(
+                                "%sgl=%s, status=%s, loaders_time_s=%.2f, Cheapest=$%s (%s), Best=$%s, tab_hint=%s, clicks=%d, via=%s%s",
+                                slot_tag,
+                                warp_res.gl or gl_eff,
+                                warp_res.cheapest_tab_status or "N/A",
+                                loaders_t,
+                                f"{warp_res.cheapest_tab_price:,.0f}",
+                                warp_res.cheapest_airline,
+                                f"{(warp_res.best_tab_price or warp_res.cheapest_tab_price):,.0f}",
+                                _fmt_hint(warp_res.tab_hint_price),
+                                warp_res.tab_clicks,
+                                redact_proxy_for_log(active_proxy),
+                                stab_suffix,
+                            )
+                            return warp_res
+                except Exception as warp_retry_exc:
+                    logger.debug("%sWARP refresh retry error: %s", slot_tag, sanitize_log_text(warp_retry_exc))
 
             # Tier 2B: Switch pooled session in-place to direct if proxy yielded 0 results or failed
             if session_to_use.proxy_url is not None:
@@ -2545,8 +2808,13 @@ def scrape_date_slot(
                         direct_res.extraction_source = "patchright_direct_fallback"
                         elapsed = time.perf_counter() - start_ts
                         loaders_t = direct_res.loaders_time_s if direct_res.loaders_time_s is not None else elapsed
+                        stab_suffix = (
+                            f", stab={direct_res.stability_telemetry}"
+                            if direct_res.stability_telemetry
+                            else ""
+                        )
                         logger.info(
-                            "%sgl=%s, status=%s, loaders_time_s=%.2f, Cheapest=$%s (%s), Best=$%s, tab_hint=%s, clicks=%d, via=direct_fallback",
+                            "%sgl=%s, status=%s, loaders_time_s=%.2f, Cheapest=$%s (%s), Best=$%s, tab_hint=%s, clicks=%d, via=direct_fallback%s",
                             slot_tag,
                             direct_res.gl or gl_eff,
                             direct_res.cheapest_tab_status or "N/A",
@@ -2556,11 +2824,14 @@ def scrape_date_slot(
                             f"{(direct_res.best_tab_price or direct_res.cheapest_tab_price):,.0f}",
                             _fmt_hint(direct_res.tab_hint_price),
                             direct_res.tab_clicks,
+                            stab_suffix,
                         )
                         return direct_res
                 except Exception as direct_exc:
                     logger.debug("%sDirect browser fallback error: %s", slot_tag, sanitize_log_text(direct_exc))
         finally:
+            if session_to_use is not None and getattr(session_to_use, "_last_diag", None):
+                init_diag = dict(session_to_use._last_diag)
             if own_session and session_to_use is not None:
                 try:
                     session_to_use.close()
@@ -2600,7 +2871,20 @@ def scrape_date_slot(
         )
         return ff_result
 
-    logger.error("%sAll 3 extraction layers failed to extract prices for URL: %s", slot_tag, url[:100])
+    diag_via = init_diag.get("via") or redact_proxy_for_log(active_proxy)
+    diag_final_url = sanitize_log_text((init_diag.get("final_url") or "")[:120]) or "N/A"
+    diag_title = sanitize_log_text((init_diag.get("title") or "")[:60]) or "N/A"
+    diag_reason = init_diag.get("reason") or "empty_dom"
+    logger.error(
+        "%sAll 3 extraction layers failed to extract prices for URL: %s [gl=%s, via=%s, final_url=%s, title=%s, reason=%s]",
+        slot_tag,
+        url[:100],
+        gl_eff,
+        diag_via,
+        diag_final_url,
+        diag_title,
+        diag_reason,
+    )
     return None
 
 

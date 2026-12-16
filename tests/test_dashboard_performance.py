@@ -3251,6 +3251,165 @@ def bench_39_scraper_early_price_stability() -> None:
     measure("39. unit_scraper_early_stability", _early_stability_test)
 
 
+def bench_40_warp_reconnect_and_error_diagnostics() -> None:
+    """Verify WARP reconnects in-place before direct fallback and failure diagnostics classify reasons."""
+    def _warp_reconnect_and_diag_test() -> str:
+        from unittest.mock import patch
+        import logging
+        import src.scraper as scraper_mod
+        from src.scraper import (
+            PooledPatchrightSession,
+            SlotScrapeResult,
+            classify_scrape_failure_reason,
+            scrape_date_slot,
+        )
+
+        # 1. Classification of failure reasons
+        assert classify_scrape_failure_reason("https://www.google.com/sorry/index", "About this page") == "captcha_sorry"
+        assert classify_scrape_failure_reason("https://consent.google.com/m", "Antes de ir a Google") == "consent_wall"
+        assert classify_scrape_failure_reason("https://www.google.com/travel/flights", "", TimeoutError("Timeout 15000ms")) == "nav_timeout"
+        assert classify_scrape_failure_reason("https://www.google.com/travel/flights", "Google Vuelos", None, cards_count=0) == "empty_dom"
+
+        sample_ok = SlotScrapeResult(
+            cheapest_tab_price=4800.0,
+            cheapest_airline="Avianca",
+            cheapest_stops="1 escala",
+            cheapest_duration="8h 10m",
+            cheapest_dep_arr="08:00 - 16:10",
+            is_self_transfer=False,
+            best_tab_price=5200.0,
+            best_airline="Avianca",
+            best_stops="1 escala",
+            best_duration="8h 10m",
+            gl="MX",
+        )
+
+        # 2. First WARP failure + successful _refresh_warp_tunnel() -> stays on warp
+        warp_proxy = "socks5://127.0.0.1:40000"
+        sess1 = PooledPatchrightSession(proxy_url=warp_proxy, headless=True)
+        sess1._context = object()
+        sess1._browser = object()
+        calls1 = {"n": 0, "relaunch": 0, "direct": 0}
+
+        def _fake_scrape_1(url: str, gl: Optional[str] = None, _currency_retry: bool = False):
+            calls1["n"] += 1
+            if calls1["n"] == 1:
+                raise RuntimeError("ERR_PROXY_TUNNEL_BLOCKED: transient")
+            return sample_ok
+
+        def _fake_relaunch_1():
+            calls1["relaunch"] += 1
+
+        def _fake_direct_1():
+            calls1["direct"] += 1
+            sess1.proxy_url = None
+
+        sess1._scrape_slot_once = _fake_scrape_1  # type: ignore[method-assign]
+        sess1._launch_browser_and_context = _fake_relaunch_1  # type: ignore[method-assign]
+        sess1._switch_to_direct_in_place = _fake_direct_1  # type: ignore[method-assign]
+
+        with patch.object(scraper_mod, "_refresh_warp_tunnel", return_value=True):
+            res1 = scrape_date_slot(
+                "https://www.google.com/travel/flights?hl=es&curr=MXN",
+                pooled_session=sess1,
+                gl="MX",
+            )
+        assert res1 is not None and res1.cheapest_tab_price == 4800.0
+        assert sess1.proxy_url == warp_proxy
+        assert calls1["relaunch"] == 1 and calls1["direct"] == 0
+
+        # 3. _refresh_warp_tunnel() returns False -> falls back to direct
+        sess2 = PooledPatchrightSession(proxy_url=warp_proxy, headless=True)
+        sess2._context = object()
+        sess2._browser = object()
+        calls2 = {"n": 0}
+
+        def _fake_scrape_2(url: str, gl: Optional[str] = None, _currency_retry: bool = False):
+            calls2["n"] += 1
+            if calls2["n"] == 1:
+                raise RuntimeError("ERR_PROXY_TUNNEL_BLOCKED: dead")
+            return sample_ok
+
+        sess2._scrape_slot_once = _fake_scrape_2  # type: ignore[method-assign]
+        sess2._launch_browser_and_context = lambda: None  # type: ignore[method-assign]
+
+        with patch.object(scraper_mod, "_refresh_warp_tunnel", return_value=False):
+            res2 = scrape_date_slot(
+                "https://www.google.com/travel/flights?hl=es&curr=MXN",
+                pooled_session=sess2,
+                gl="MX",
+            )
+        assert res2 is not None and res2.extraction_source == "patchright_direct_fallback"
+        assert sess2.proxy_url is None
+
+        # 4. Second consecutive failure on warp after refresh -> falls back to direct
+        sess3 = PooledPatchrightSession(proxy_url=warp_proxy, headless=True)
+        sess3._context = object()
+        sess3._browser = object()
+        calls3 = {"n": 0}
+
+        def _fake_scrape_3(url: str, gl: Optional[str] = None, _currency_retry: bool = False):
+            calls3["n"] += 1
+            if calls3["n"] <= 2:
+                raise RuntimeError("ERR_PROXY_TUNNEL_BLOCKED: still blocked")
+            return sample_ok
+
+        sess3._scrape_slot_once = _fake_scrape_3  # type: ignore[method-assign]
+        sess3._launch_browser_and_context = lambda: None  # type: ignore[method-assign]
+
+        with patch.object(scraper_mod, "_refresh_warp_tunnel", return_value=True):
+            res3 = scrape_date_slot(
+                "https://www.google.com/travel/flights?hl=es&curr=MXN",
+                pooled_session=sess3,
+                gl="MX",
+            )
+        assert res3 is not None and res3.extraction_source == "patchright_direct_fallback"
+        assert sess3.proxy_url is None
+
+        # 5. Enriched All 3 extraction layers failed log
+        sess4 = PooledPatchrightSession(proxy_url=None, headless=True)
+        sess4._context = object()
+        sess4._browser = object()
+        sess4._last_diag = {
+            "final_url": "https://www.google.com/sorry/index?continue=abc",
+            "title": "Unusual traffic",
+            "reason": "captcha_sorry",
+            "via": "direct",
+        }
+        sess4.scrape_slot_in_browser = lambda url, gl=None: None  # type: ignore[method-assign]
+
+        captured_logs: list[str] = []
+
+        class _ListHandler(logging.Handler):
+            def emit(self, record: logging.LogRecord) -> None:
+                captured_logs.append(self.format(record))
+
+        handler = _ListHandler()
+        scraper_logger = logging.getLogger("flightpulse.scraper")
+        scraper_logger.addHandler(handler)
+        try:
+            with (
+                patch.object(scraper_mod, "scrape_via_curl_cffi_ssr", return_value=None),
+                patch.object(scraper_mod, "scrape_via_fast_flights_fallback", return_value=None),
+            ):
+                res4 = scrape_date_slot(
+                    "https://www.google.com/travel/flights?hl=es&curr=MXN",
+                    pooled_session=sess4,
+                    gl="MX",
+                )
+            assert res4 is None
+        finally:
+            scraper_logger.removeHandler(handler)
+
+        assert any(
+            "All 3 extraction layers failed" in msg and "reason=captcha_sorry" in msg and "via=direct" in msg
+            for msg in captured_logs
+        )
+        return "WARP reconnect retention + direct fallback + reason diagnostics OK"
+
+    measure("40. unit_warp_reconnect_and_diag", _warp_reconnect_and_diag_test)
+
+
 def print_summary_table() -> None:
     print("\n" + "=" * 108)
     print(f"{'ACTION':<38} | {'TIME (ms)':>10} | {'SQL':>5} | {'CONNS':>5} | {'STATUS':<6} | {'DETAIL'}")
@@ -3304,6 +3463,7 @@ def main() -> int:
     bench_37_runner_soft_budget_and_signal_flush()
     bench_38_runner_destination_circuit_breaker()
     bench_39_scraper_early_price_stability()
+    bench_40_warp_reconnect_and_error_diagnostics()
     print_summary_table()
     return 0
 
