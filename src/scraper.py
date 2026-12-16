@@ -2523,6 +2523,7 @@ def scrape_date_slot_multi_gl(
     proxy_url: Optional[str] = None,
     date_range_label: str = "",
     inter_gl_delay: tuple[float, float] = (1.0, 1.8),
+    should_stop: Optional[Callable[[], bool]] = None,
 ) -> Optional[SlotScrapeResult]:
     """
     Compete a `date_slot` across all markets in `gl_pool` (deduplicated, in order,
@@ -2562,6 +2563,14 @@ def scrape_date_slot_multi_gl(
 
     try:
         for idx, gl_code in enumerate(markets):
+            if idx > 0 and should_stop is not None and should_stop():
+                logger.warning(
+                    "%sMulti-GL stopping before gl=%s due to stop signal/budget (%d candidate(s) collected).",
+                    slot_tag,
+                    gl_code,
+                    len(candidates),
+                )
+                break
             res: Optional[SlotScrapeResult] = None
             try:
                 res = scrape_date_slot(
@@ -2589,6 +2598,8 @@ def scrape_date_slot_multi_gl(
                 summary_parts.append(f"{gl_code}=ERR")
 
             if idx < len(markets) - 1 and inter_gl_delay:
+                if should_stop is not None and should_stop():
+                    continue
                 lo, hi = inter_gl_delay
                 if hi > 0:
                     time.sleep(random.uniform(max(0.0, lo), max(lo, hi)))

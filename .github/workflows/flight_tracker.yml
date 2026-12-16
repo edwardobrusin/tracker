@@ -131,4 +131,4 @@ jobs:
           if [ "${{ inputs.force_all }}" = "true" ]; then
             FORCE_FLAG="--force-all"
           fi
-          xvfb-run --auto-servernum --server-args="-screen 0 1920x1080x24" python -m src.runner --shard-index ${{ matrix.shard }} --total-shards ${{ needs.plan-shards.outputs.total_shards }} --max-slots $MAX_SLOTS $FORCE_FLAG
+          xvfb-run --auto-servernum --server-args="-screen 0 1920x1080x24" python -m src.runner --shard-index ${{ matrix.shard }} --total-shards ${{ needs.plan-shards.outputs.total_shards }} --max-slots $MAX_SLOTS --soft-budget-seconds 2100 $FORCE_FLAG

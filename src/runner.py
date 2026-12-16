@@ -75,6 +75,9 @@ from src.tfs_builder import resolve_slot_google_flights_url
 
 logger = logging.getLogger("flightpulse.runner")
 
+MAX_CONSECUTIVE_DEST_FAILURES = 3
+DEFAULT_SOFT_BUDGET_SECONDS = 2100
+
 __all__ = [
     "ProxyCircuitBreaker",
     "assign_destinations_to_shard",
@@ -187,6 +190,8 @@ def run_sharded_dispatcher(
     total_shards: int = 1,
     dry_run: bool = False,
     progress_callback: Optional[Callable[[int, int, str, Optional[dict[str, Any]]], None]] = None,
+    soft_budget_seconds: int = DEFAULT_SOFT_BUDGET_SECONDS,
+    max_consecutive_dest_failures: int = MAX_CONSECUTIVE_DEST_FAILURES,
 ) -> dict[str, Any]:
     """
     Execute a 3-phase RAM-buffered Multi-GL scraping batch across due `date_slots`
@@ -232,6 +237,9 @@ def run_sharded_dispatcher(
             "scraped_ok": 0,
             "failed": 0,
             "alerts_sent": 0,
+            "interrupted": False,
+            "deferred": 0,
+            "circuit_skipped": 0,
             "elapsed_seconds": round(time.perf_counter() - start_time, 2),
             "tier_telemetry": {},
             "results": [],
@@ -304,18 +312,28 @@ def run_sharded_dispatcher(
     # ==========================================================================
     # PHASE 2: 100% IN-RAM MULTI-GL SCRAPING (ZERO DB CALLS)
     # ==========================================================================
+    run_start = time.monotonic()
     is_main_thread = threading.current_thread() is threading.main_thread()
     prev_sigterm: Any = None
     prev_sigint: Any = None
     interrupted = False
+    deferred_count = 0
+    circuit_skipped = 0
+    shutdown_state: dict[str, Optional[str]] = {"signal": None}
+
+    def stop_reason() -> Optional[str]:
+        if shutdown_state["signal"] is not None:
+            return f"signal:{shutdown_state['signal']}"
+        if soft_budget_seconds > 0 and (time.monotonic() - run_start) >= soft_budget_seconds:
+            return "soft_budget"
+        return None
 
     def _signal_handler(signum: int, frame: Any) -> None:
-        logger.warning(
-            "Received signal %d during Phase 2 scraping; aborting loop to flush %d RAM result(s).",
-            signum,
-            len(ram_results),
-        )
-        raise _GracefulShutdown()
+        try:
+            sig_name = signal.Signals(signum).name
+        except Exception:
+            sig_name = str(signum)
+        shutdown_state["signal"] = sig_name
 
     if is_main_thread:
         prev_sigterm = signal.getsignal(signal.SIGTERM)
@@ -353,11 +371,25 @@ def run_sharded_dispatcher(
                 active_idx, current_channel = nxt_idx, nxt_ch
 
         for dest_idx, (d_id, dest_slots) in enumerate(slots_by_dest.items()):
+            reason = stop_reason()
+            if reason is not None:
+                deferred_count = max(0, total_due - processed_count - circuit_skipped)
+                logger.warning(
+                    "[GRACEFUL_STOP] Stopping scraping early (reason=%s, completed=%d, deferred=%d) to flush partial results",
+                    reason,
+                    processed_count,
+                    deferred_count,
+                )
+                interrupted = True
+                break
+
             if session is not None and dest_idx > 0:
                 session.reset_for_new_destination()
 
             dest_meta = dest_meta_map[d_id]
             dest_gl_pool: list[str] = dest_meta["gl_pool"]
+            consecutive_dest_failures = 0
+            stop_requested = False
 
             logger.info(
                 "Scraping destination [%d] %s (%s -> %s, gl_pool=%s): %d due slot(s) via (%s, %s)",
@@ -372,6 +404,19 @@ def run_sharded_dispatcher(
             )
 
             for slot_idx, slot in enumerate(dest_slots):
+                reason = stop_reason()
+                if reason is not None:
+                    deferred_count = max(0, total_due - processed_count - circuit_skipped)
+                    logger.warning(
+                        "[GRACEFUL_STOP] Stopping scraping early (reason=%s, completed=%d, deferred=%d) to flush partial results",
+                        reason,
+                        processed_count,
+                        deferred_count,
+                    )
+                    interrupted = True
+                    stop_requested = True
+                    break
+
                 s_id = int(slot["id"])
                 s_label = slot.get("label") or f"{slot.get('outbound_date')} -> {slot.get('return_date')}"
                 url = resolve_slot_google_flights_url(slot, dest_meta)
@@ -395,6 +440,7 @@ def run_sharded_dispatcher(
                         pooled_session=session,
                         proxy_url=current_channel,
                         date_range_label=date_range_label,
+                        should_stop=lambda: stop_reason() is not None,
                     )
                     if session is not None and session.proxy_url != current_channel:
                         breaker.record_failure(current_channel, "proxy_switched_to_direct")
@@ -419,7 +465,7 @@ def run_sharded_dispatcher(
 
                 eff_price = _effective_result_price(scrape_res)
 
-                if (scrape_res is None or eff_price is None or eff_price <= 0) and len(channel_chain) > 1:
+                if (scrape_res is None or eff_price is None or eff_price <= 0) and len(channel_chain) > 1 and stop_reason() is None:
                     failed_route = _effective_route_key(used_channel)
                     nxt_idx, nxt_ch, ok_adv = _advance_channel(active_idx, failed_route=failed_route)
                     if ok_adv:
@@ -445,6 +491,7 @@ def run_sharded_dispatcher(
                                 pooled_session=session,
                                 proxy_url=current_channel,
                                 date_range_label=date_range_label,
+                                should_stop=lambda: stop_reason() is not None,
                             )
                             used_channel = session.proxy_url if session is not None else current_channel
                             eff_price = _effective_result_price(scrape_res)
@@ -462,6 +509,7 @@ def run_sharded_dispatcher(
                 processed_count += 1
 
                 if scrape_res is not None and eff_price is not None and eff_price > 0:
+                    consecutive_dest_failures = 0
                     scraped_ok += 1
                     breaker.record_success(used_channel)
                     tier_key = (get_proxy_tier(used_channel), redact_account_for_log(get_proxy_account(used_channel)))
@@ -571,9 +619,33 @@ def run_sharded_dispatcher(
                             fail_summary,
                         )
 
+                    _, _, has_more_escalation = _advance_channel(
+                        active_idx,
+                        failed_route=_effective_route_key(used_channel),
+                    )
+                    if not has_more_escalation:
+                        consecutive_dest_failures += 1
+                        remaining_dest_slots = len(dest_slots) - 1 - slot_idx
+                        if (
+                            max_consecutive_dest_failures > 0
+                            and consecutive_dest_failures >= max_consecutive_dest_failures
+                            and remaining_dest_slots > 0
+                        ):
+                            logger.warning(
+                                "[CIRCUIT_BREAKER] Destination [%d] %s hit %d consecutive full failures on final route; skipping remaining %d slot(s) for this run",
+                                d_id,
+                                dest_meta.get("name"),
+                                consecutive_dest_failures,
+                                remaining_dest_slots,
+                            )
+                            circuit_skipped += remaining_dest_slots
+                            break
+
                 # Anti-ban jitter between date slots
-                if slot_idx < len(dest_slots) - 1:
+                if slot_idx < len(dest_slots) - 1 and stop_reason() is None:
                     time.sleep(random.uniform(2.5, 4.5))
+            if stop_requested:
+                break
     except (_GracefulShutdown, KeyboardInterrupt):
         interrupted = True
         logger.warning("Phase 2 interrupted; flushing %d buffered RAM results before exit.", len(ram_results))
@@ -680,8 +752,14 @@ def run_sharded_dispatcher(
 
     elapsed = round(time.perf_counter() - start_time, 2)
     telemetry_dict = {f"{tier}:{ch}": cnt for (tier, ch), cnt in sorted(tier_telemetry.items())}
+    extra_parts: list[str] = []
+    if deferred_count > 0:
+        extra_parts.append(f"Deferred: {deferred_count}")
+    if circuit_skipped > 0:
+        extra_parts.append(f"CircuitSkipped: {circuit_skipped}")
+    extra_str = (" | " + " | ".join(extra_parts)) if extra_parts else ""
     logger.info(
-        "Shard %d/%d finished in %.2fs | Due: %d | OK: %d | Failed: %d | Alerts: %d | Interrupted: %s | Telemetry: %s",
+        "Shard %d/%d finished in %.2fs | Due: %d | OK: %d | Failed: %d | Alerts: %d | Interrupted: %s%s | Telemetry: %s",
         shard_index,
         total_shards,
         elapsed,
@@ -690,6 +768,7 @@ def run_sharded_dispatcher(
         failed,
         alerts_sent,
         interrupted,
+        extra_str,
         telemetry_dict,
     )
     return {
@@ -700,6 +779,8 @@ def run_sharded_dispatcher(
         "failed": failed,
         "alerts_sent": alerts_sent,
         "interrupted": interrupted,
+        "deferred": deferred_count,
+        "circuit_skipped": circuit_skipped,
         "elapsed_seconds": elapsed,
         "tier_telemetry": telemetry_dict,
         "exhausted_accounts": sorted(redact_account_for_log(a) for a in breaker.exhausted_accounts),
@@ -913,6 +994,12 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
         default="",
         help="Optional output file path (defaults to GITHUB_OUTPUT env var)",
     )
+    parser.add_argument(
+        "--soft-budget-seconds",
+        type=int,
+        default=DEFAULT_SOFT_BUDGET_SECONDS,
+        help=f"Soft time budget in seconds before graceful flush (0 disables; default: {DEFAULT_SOFT_BUDGET_SECONDS})",
+    )
     return parser.parse_args(argv)
 
 
@@ -943,8 +1030,9 @@ def main(argv: Optional[list[str]] = None) -> int:
         shard_index=args.shard_index,
         total_shards=args.total_shards,
         dry_run=args.dry_run,
+        soft_budget_seconds=args.soft_budget_seconds,
     )
-    if summary["total_due"] > 0 and summary["scraped_ok"] == 0:
+    if summary["total_due"] > 0 and summary["scraped_ok"] == 0 and not summary.get("interrupted"):
         logger.error("All %d attempted date slots failed to return prices.", summary["total_due"])
         return 1
     return 0

@@ -2836,6 +2836,377 @@ def bench_36_dynamic_shard_plan_and_github_output() -> None:
     measure("36. unit_dynamic_shard_plan_and_output", _dynamic_shard_test)
 
 
+def bench_37_runner_soft_budget_and_signal_flush() -> None:
+    """Verify soft budget expiration, SIGTERM/SIGINT handler restoration, and multi-GL should_stop."""
+    def _resilience_budget_and_signal_test() -> str:
+        import datetime as _dt
+        import signal as _sig
+        import src.runner as _runner_mod
+        import src.scraper as _scraper_mod
+
+        def _make_offer(price: float, gl_code: str = "MX") -> SlotScrapeResult:
+            return SlotScrapeResult(
+                cheapest_tab_price=price,
+                cheapest_airline="TestAir",
+                cheapest_stops="1 escala",
+                cheapest_duration="12 h 00 min",
+                cheapest_dep_arr="10:00 - 22:00",
+                is_self_transfer=False,
+                origin_airport="MEX",
+                destination_airport="MAD",
+                best_tab_price=price + 100.0,
+                gl=gl_code,
+                winning_gl=gl_code,
+            )
+
+        class _FakeSession:
+            def __init__(self, proxy_url: Optional[str] = None) -> None:
+                self.proxy_url = proxy_url
+
+            def start(self) -> "_FakeSession":
+                return self
+
+            def reset_for_new_destination(self) -> None:
+                return None
+
+            def close(self) -> None:
+                return None
+
+        def _make_pkg(slot_ids: list[int]) -> dict[str, Any]:
+            return {
+                "batch_started_at": _dt.datetime(2026, 4, 15, 12, 0, tzinfo=_dt.timezone.utc),
+                "total_active_destinations": 1,
+                "assigned_destinations": [
+                    {"id": 1, "name": "Madrid", "origin": "MEX", "destination": "MAD", "gl": "MX", "gl_pool": "MX,IT,DE"}
+                ],
+                "due_slots": [
+                    {
+                        "id": sid,
+                        "destination_id": 1,
+                        "destination_name": "Madrid",
+                        "origin": "MEX",
+                        "destination": "MAD",
+                        "gl": "MX",
+                        "gl_pool": "MX,IT,DE",
+                        "label": f"Slot-{sid}",
+                        "outbound_date": "2026-10-01",
+                        "return_date": "2026-10-15",
+                        "google_flights_url": f"https://www.google.com/travel/flights?q=slot{sid}",
+                    }
+                    for sid in slot_ids
+                ],
+            }
+
+        orig_runner = {
+            "init_db": _runner_mod.init_db,
+            "fetch_shard_due_work_package": _runner_mod.fetch_shard_due_work_package,
+            "close_db_connection": _runner_mod.close_db_connection,
+            "get_proxy_pool": _runner_mod.get_proxy_pool,
+            "PooledPatchrightSession": _runner_mod.PooledPatchrightSession,
+            "scrape_date_slot_multi_gl": _runner_mod.scrape_date_slot_multi_gl,
+            "flush_shard_results_batch": _runner_mod.flush_shard_results_batch,
+            "evaluate_slot_alert_triggers": _runner_mod.evaluate_slot_alert_triggers,
+            "monotonic": _runner_mod.time.monotonic,
+            "sleep": _runner_mod.time.sleep,
+        }
+        orig_scraper_fn = _scraper_mod.scrape_date_slot
+
+        try:
+            # Subcase A: soft_budget_seconds expires after slot 1 of 3
+            clock_val = [1000.0]
+            flushed_a: list[dict[str, Any]] = []
+            scraped_urls_a: list[str] = []
+
+            def _fake_monotonic_a() -> float:
+                return clock_val[0]
+
+            def _fake_scrape_a(**kwargs: Any) -> Optional[SlotScrapeResult]:
+                scraped_urls_a.append(str(kwargs.get("url")))
+                clock_val[0] += 15.0
+                return _make_offer(12000.0, "MX")
+
+            def _fake_flush_a(*, ram_results: Any, batch_started_at: Any, failed_slot_ids: Any = None) -> dict[str, Any]:
+                flushed_a.append(
+                    {"ram_results": list(ram_results), "failed_slot_ids": list(failed_slot_ids or [])}
+                )
+                return {
+                    "snapshots_inserted": len(ram_results),
+                    "slots_updated": len(ram_results),
+                    "failed_touched": len(failed_slot_ids or []),
+                    "skipped_stale": 0,
+                    "stale_slot_ids": [],
+                }
+
+            _runner_mod.init_db = lambda *a, **kw: None  # type: ignore[assignment]
+            _runner_mod.fetch_shard_due_work_package = lambda *a, **kw: _make_pkg([101, 102, 103])  # type: ignore[assignment]
+            _runner_mod.close_db_connection = lambda *a, **kw: None  # type: ignore[assignment]
+            _runner_mod.get_proxy_pool = lambda *a, **kw: [None]  # type: ignore[assignment]
+            _runner_mod.PooledPatchrightSession = _FakeSession  # type: ignore[assignment,misc]
+            _runner_mod.scrape_date_slot_multi_gl = _fake_scrape_a  # type: ignore[assignment]
+            _runner_mod.flush_shard_results_batch = _fake_flush_a  # type: ignore[assignment]
+            _runner_mod.evaluate_slot_alert_triggers = lambda *a, **kw: None  # type: ignore[assignment]
+            _runner_mod.time.monotonic = _fake_monotonic_a  # type: ignore[assignment]
+            _runner_mod.time.sleep = lambda *_a, **_kw: None  # type: ignore[assignment]
+
+            summary_a = _runner_mod.run_sharded_dispatcher(
+                shard_index=0,
+                total_shards=1,
+                soft_budget_seconds=10,
+            )
+            assert summary_a["interrupted"] is True, f"Expected interrupted=True, got {summary_a}"
+            assert summary_a["scraped_ok"] == 1, f"Expected scraped_ok=1, got {summary_a}"
+            assert summary_a["deferred"] == 2, f"Expected deferred=2, got {summary_a}"
+            assert len(scraped_urls_a) == 1, f"Expected 1 scraped slot, got {scraped_urls_a}"
+            assert len(flushed_a) == 1 and [r["date_slot_id"] for r in flushed_a[0]["ram_results"]] == [101], (
+                f"Expected flush of slot 101 only, got {flushed_a}"
+            )
+
+            # Subcase B1: scrape_date_slot_multi_gl honors should_stop between GLs
+            gl_calls: list[str] = []
+            stop_flag = [False]
+
+            def _fake_single_gl(url: str, pooled_session: Any = None, proxy_url: Any = None, date_range_label: str = "", gl: str = "MX") -> Optional[SlotScrapeResult]:
+                gl_calls.append(gl)
+                stop_flag[0] = True
+                return _make_offer(11500.0, gl)
+
+            _scraper_mod.scrape_date_slot = _fake_single_gl  # type: ignore[assignment]
+            multi_res = _scraper_mod.scrape_date_slot_multi_gl(
+                url="https://www.google.com/travel/flights?q=test",
+                gl_pool=["MX", "IT", "DE"],
+                pooled_session=_FakeSession(),  # type: ignore[arg-type]
+                inter_gl_delay=(0.0, 0.0),
+                should_stop=lambda: stop_flag[0],
+            )
+            assert multi_res is not None and multi_res.winning_gl == "MX", f"Expected MX partial winner, got {multi_res}"
+            assert gl_calls == ["MX"], f"Expected only MX before should_stop, got {gl_calls}"
+
+            # Subcase B2: signal handler in run_sharded_dispatcher sets stop flag, flushes, and restores handlers
+            clock_val[0] = 2000.0
+            flushed_b: list[dict[str, Any]] = []
+            scraped_urls_b: list[str] = []
+            should_stop_seen_true = [False]
+            orig_sigterm = _sig.getsignal(_sig.SIGTERM)
+            orig_sigint = _sig.getsignal(_sig.SIGINT)
+
+            def _fake_scrape_b(**kwargs: Any) -> Optional[SlotScrapeResult]:
+                scraped_urls_b.append(str(kwargs.get("url")))
+                handler = _sig.getsignal(_sig.SIGTERM)
+                assert callable(handler), "Expected SIGTERM handler installed"
+                handler(_sig.SIGTERM, None)
+                cb = kwargs.get("should_stop")
+                if callable(cb) and cb():
+                    should_stop_seen_true[0] = True
+                return _make_offer(13000.0, "MX")
+
+            def _fake_flush_b(*, ram_results: Any, batch_started_at: Any, failed_slot_ids: Any = None) -> dict[str, Any]:
+                flushed_b.append(
+                    {"ram_results": list(ram_results), "failed_slot_ids": list(failed_slot_ids or [])}
+                )
+                return {
+                    "snapshots_inserted": len(ram_results),
+                    "slots_updated": len(ram_results),
+                    "failed_touched": len(failed_slot_ids or []),
+                    "skipped_stale": 0,
+                    "stale_slot_ids": [],
+                }
+
+            _runner_mod.scrape_date_slot_multi_gl = _fake_scrape_b  # type: ignore[assignment]
+            _runner_mod.flush_shard_results_batch = _fake_flush_b  # type: ignore[assignment]
+
+            summary_b = _runner_mod.run_sharded_dispatcher(
+                shard_index=0,
+                total_shards=1,
+                soft_budget_seconds=2100,
+            )
+            assert summary_b["interrupted"] is True, f"Expected interrupted=True on signal, got {summary_b}"
+            assert should_stop_seen_true[0] is True, "Expected should_stop() to turn True after signal"
+            assert len(scraped_urls_b) == 1, f"Expected 1 slot scraped before signal exit, got {scraped_urls_b}"
+            assert len(flushed_b) == 1 and [r["date_slot_id"] for r in flushed_b[0]["ram_results"]] == [101]
+            assert _sig.getsignal(_sig.SIGTERM) is orig_sigterm, "SIGTERM handler not restored"
+            assert _sig.getsignal(_sig.SIGINT) is orig_sigint, "SIGINT handler not restored"
+        finally:
+            _scraper_mod.scrape_date_slot = orig_scraper_fn  # type: ignore[assignment]
+            _runner_mod.time.monotonic = orig_runner["monotonic"]  # type: ignore[assignment]
+            _runner_mod.time.sleep = orig_runner["sleep"]  # type: ignore[assignment]
+            for k in (
+                "init_db",
+                "fetch_shard_due_work_package",
+                "close_db_connection",
+                "get_proxy_pool",
+                "PooledPatchrightSession",
+                "scrape_date_slot_multi_gl",
+                "flush_shard_results_batch",
+                "evaluate_slot_alert_triggers",
+            ):
+                setattr(_runner_mod, k, orig_runner[k])
+
+        return "soft_budget=1/3 flushed, multi_gl should_stop=MX only, SIGTERM restored & flushed"
+
+    measure("37. unit_runner_soft_budget_signal", _resilience_budget_and_signal_test)
+
+
+def bench_38_runner_destination_circuit_breaker() -> None:
+    """Verify per-destination circuit breaker skips remaining slots after 3 final-route failures."""
+    def _dest_circuit_breaker_test() -> str:
+        import datetime as _dt
+        import src.runner as _runner_mod
+
+        class _FakeSession:
+            def __init__(self, proxy_url: Optional[str] = None) -> None:
+                self.proxy_url = proxy_url
+
+            def start(self) -> "_FakeSession":
+                return self
+
+            def reset_for_new_destination(self) -> None:
+                return None
+
+            def close(self) -> None:
+                return None
+
+        bad_slots = [
+            {
+                "id": 1000 + i,
+                "destination_id": 10,
+                "destination_name": "BadDest",
+                "origin": "MEX",
+                "destination": "ZZZ",
+                "gl": "MX",
+                "gl_pool": "MX",
+                "label": f"Bad-{i}",
+                "outbound_date": f"2026-11-0{i}",
+                "return_date": f"2026-11-1{i}",
+                "google_flights_url": f"https://www.google.com/travel/flights?q=bad{i}",
+            }
+            for i in range(1, 7)
+        ]
+        good_slots = [
+            {
+                "id": 2000 + i,
+                "destination_id": 20,
+                "destination_name": "GoodDest",
+                "origin": "MEX",
+                "destination": "MAD",
+                "gl": "MX",
+                "gl_pool": "MX",
+                "label": f"Good-{i}",
+                "outbound_date": f"2026-12-0{i}",
+                "return_date": f"2026-12-1{i}",
+                "google_flights_url": f"https://www.google.com/travel/flights?q=good{i}",
+            }
+            for i in range(1, 3)
+        ]
+
+        def _fake_fetch_pkg(*args: Any, **kwargs: Any) -> dict[str, Any]:
+            return {
+                "batch_started_at": _dt.datetime(2026, 4, 15, 12, 0, tzinfo=_dt.timezone.utc),
+                "total_active_destinations": 2,
+                "assigned_destinations": [
+                    {"id": 10, "name": "BadDest", "origin": "MEX", "destination": "ZZZ", "gl": "MX", "gl_pool": "MX"},
+                    {"id": 20, "name": "GoodDest", "origin": "MEX", "destination": "MAD", "gl": "MX", "gl_pool": "MX"},
+                ],
+                "due_slots": bad_slots + good_slots,
+            }
+
+        attempted_urls: list[str] = []
+        flushed_payloads: list[dict[str, Any]] = []
+
+        def _fake_scrape(**kwargs: Any) -> Optional[SlotScrapeResult]:
+            url = str(kwargs.get("url"))
+            attempted_urls.append(url)
+            if "q=bad" in url:
+                return None
+            return SlotScrapeResult(
+                cheapest_tab_price=14500.0,
+                cheapest_airline="Iberia",
+                cheapest_stops="Directo",
+                cheapest_duration="10 h 30 min",
+                cheapest_dep_arr="20:00 - 13:30",
+                is_self_transfer=False,
+                origin_airport="MEX",
+                destination_airport="MAD",
+                best_tab_price=14500.0,
+                gl="MX",
+                winning_gl="MX",
+            )
+
+        def _fake_flush(*, ram_results: Any, batch_started_at: Any, failed_slot_ids: Any = None) -> dict[str, Any]:
+            flushed_payloads.append(
+                {
+                    "ram_ids": [int(r["date_slot_id"]) for r in ram_results],
+                    "failed_slot_ids": list(failed_slot_ids or []),
+                }
+            )
+            return {
+                "snapshots_inserted": len(ram_results),
+                "slots_updated": len(ram_results),
+                "failed_touched": len(failed_slot_ids or []),
+                "skipped_stale": 0,
+                "stale_slot_ids": [],
+            }
+
+        orig_attrs = {
+            "init_db": _runner_mod.init_db,
+            "fetch_shard_due_work_package": _runner_mod.fetch_shard_due_work_package,
+            "close_db_connection": _runner_mod.close_db_connection,
+            "get_proxy_pool": _runner_mod.get_proxy_pool,
+            "PooledPatchrightSession": _runner_mod.PooledPatchrightSession,
+            "scrape_date_slot_multi_gl": _runner_mod.scrape_date_slot_multi_gl,
+            "flush_shard_results_batch": _runner_mod.flush_shard_results_batch,
+            "evaluate_slot_alert_triggers": _runner_mod.evaluate_slot_alert_triggers,
+            "sleep": _runner_mod.time.sleep,
+        }
+        try:
+            _runner_mod.init_db = lambda *a, **kw: None  # type: ignore[assignment]
+            _runner_mod.fetch_shard_due_work_package = _fake_fetch_pkg  # type: ignore[assignment]
+            _runner_mod.close_db_connection = lambda *a, **kw: None  # type: ignore[assignment]
+            _runner_mod.get_proxy_pool = lambda *a, **kw: [None]  # type: ignore[assignment]
+            _runner_mod.PooledPatchrightSession = _FakeSession  # type: ignore[assignment,misc]
+            _runner_mod.scrape_date_slot_multi_gl = _fake_scrape  # type: ignore[assignment]
+            _runner_mod.flush_shard_results_batch = _fake_flush  # type: ignore[assignment]
+            _runner_mod.evaluate_slot_alert_triggers = lambda *a, **kw: None  # type: ignore[assignment]
+            _runner_mod.time.sleep = lambda *_a, **_kw: None  # type: ignore[assignment]
+
+            summary = _runner_mod.run_sharded_dispatcher(
+                shard_index=0,
+                total_shards=1,
+                soft_budget_seconds=0,
+                max_consecutive_dest_failures=3,
+            )
+            bad_attempts = [u for u in attempted_urls if "q=bad" in u]
+            good_attempts = [u for u in attempted_urls if "q=good" in u]
+            assert len(bad_attempts) == 3, f"Expected 3 attempts on BadDest before circuit breaker, got {len(bad_attempts)}"
+            assert len(good_attempts) == 2, f"Expected 2 attempts on GoodDest, got {len(good_attempts)}"
+            assert summary["failed"] == 3, f"Expected failed=3, got {summary}"
+            assert summary["scraped_ok"] == 2, f"Expected scraped_ok=2, got {summary}"
+            assert summary["circuit_skipped"] == 3, f"Expected circuit_skipped=3, got {summary}"
+            assert len(flushed_payloads) == 1
+            assert flushed_payloads[0]["failed_slot_ids"] == [1001, 1002, 1003], (
+                f"Expected only 3 failed_slot_ids, got {flushed_payloads[0]['failed_slot_ids']}"
+            )
+            assert flushed_payloads[0]["ram_ids"] == [2001, 2002], (
+                f"Expected GoodDest slots flushed, got {flushed_payloads[0]['ram_ids']}"
+            )
+        finally:
+            _runner_mod.time.sleep = orig_attrs["sleep"]  # type: ignore[assignment]
+            for k in (
+                "init_db",
+                "fetch_shard_due_work_package",
+                "close_db_connection",
+                "get_proxy_pool",
+                "PooledPatchrightSession",
+                "scrape_date_slot_multi_gl",
+                "flush_shard_results_batch",
+                "evaluate_slot_alert_triggers",
+            ):
+                setattr(_runner_mod, k, orig_attrs[k])
+
+        return "BadDest=3 attempts/3 skipped, GoodDest=2/2 OK & flushed"
+
+    measure("38. unit_runner_dest_circuit_breaker", _dest_circuit_breaker_test)
+
+
 def print_summary_table() -> None:
     print("\n" + "=" * 108)
     print(f"{'ACTION':<38} | {'TIME (ms)':>10} | {'SQL':>5} | {'CONNS':>5} | {'STATUS':<6} | {'DETAIL'}")
@@ -2886,6 +3257,8 @@ def main() -> int:
     bench_34_runner_escalation_skips_duplicate_direct_route()
     bench_35_tfs_time_windows_and_regreso_ui()
     bench_36_dynamic_shard_plan_and_github_output()
+    bench_37_runner_soft_budget_and_signal_flush()
+    bench_38_runner_destination_circuit_breaker()
     print_summary_table()
     return 0
 
