@@ -1263,7 +1263,7 @@ def estimate_destination_shard_weight(dest: dict[str, Any]) -> float:
     origin_count = _count_airports_for_weight(dest.get("origin_airports"), dest.get("origin"))
     destination_count = _count_airports_for_weight(dest.get("destination_airports"), dest.get("destination"))
     corridor_pairs = max(1, origin_count * destination_count)
-    corridor_multiplier = 1.0 + 0.15 * max(0, corridor_pairs - 4)
+    corridor_multiplier = 1.0 + min(0.30, 0.02 * max(0, corridor_pairs - 4))
     return round(slots * gl_count * corridor_multiplier, 2)
 
 

@@ -1150,7 +1150,7 @@ def bench_19_direct_cheapest_flow() -> None:
             tab_source="cheapest",
         )
 
-        sess._wait_for_direct_cheapest_settled = lambda page, t_goto, max_wait_s=35.0: (  # type: ignore[method-assign]
+        sess._wait_for_direct_cheapest_settled = lambda page, t_goto, max_wait_s=35.0, **_kwargs: (  # type: ignore[method-assign]
             "direct_cheapest_settled", 15951.0, 0, 0, 12.4
         )
         sess._extract_sectioned_dom_cards = lambda page, max_cards=80, expected_currency=None: (  # type: ignore[method-assign]
@@ -2342,9 +2342,9 @@ def bench_32_weighted_shard_bin_packing() -> None:
         ]
         dests = [heavy_3x5, med_2x5_a, med_2x5_b, *light_dests]
 
-        assert estimate_destination_shard_weight(heavy_3x5) == 132.5
-        assert estimate_destination_shard_weight(med_2x5_a) == 57.0
-        assert estimate_destination_shard_weight(med_2x5_b) == 57.0
+        assert estimate_destination_shard_weight(heavy_3x5) == 61.0
+        assert estimate_destination_shard_weight(med_2x5_a) == 33.6
+        assert estimate_destination_shard_weight(med_2x5_b) == 33.6
         assert estimate_destination_shard_weight({"id": 107, "active_slot_count": 4}) == 4.0
 
         shards = partition_destinations_into_shards(dests, total_shards=6)
@@ -2758,11 +2758,11 @@ def bench_36_dynamic_shard_plan_and_github_output() -> None:
             "origin_airports": ["MEX", "NLU", "TLC"],
             "destination_airports": ["NRT", "HND", "KIX", "ITM", "NGO"],
         }
-        assert estimate_destination_shard_weight(heavy_dest) == 132.5
+        assert estimate_destination_shard_weight(heavy_dest) == 61.0
         single_heavy_plan = compute_dynamic_shard_plan([(heavy_dest, [{"id": i} for i in range(10)])])
         assert single_heavy_plan["total_shards"] == 1
         assert single_heavy_plan["matrix"] == [0]
-        assert single_heavy_plan["total_weight"] == 132.5
+        assert single_heavy_plan["total_weight"] == 61.0
 
         dests_24 = [
             {
@@ -3547,6 +3547,150 @@ def bench_41_fail_fast_block_diagnostics_and_tier3_skip() -> None:
     measure("41. unit_phase5a_fail_fast_and_diag", _phase5a_test)
 
 
+def bench_42_phase5b_cookie_warp_empty_shell_and_weight() -> None:
+    """Verify Phase 5B: cookie preservation, WARP IP rotation, empty_shell early abort, and recalibrated weights."""
+    def _phase5b_test() -> str:
+        from unittest.mock import MagicMock, patch
+        import logging
+        import src.scraper as scraper_mod
+        from src.scraper import (
+            GOOGLE_CONSENT_COOKIES,
+            PooledPatchrightSession,
+            _refresh_warp_tunnel,
+        )
+
+        # 1. reset_for_new_destination() does NOT call clear_cookies() and preserves existing cookies
+        sess_reset = PooledPatchrightSession(proxy_url=None, headless=True)
+        ctx_reset = MagicMock()
+        sess_reset._context = ctx_reset
+        sess_reset.reset_for_new_destination()
+        ctx_reset.clear_cookies.assert_not_called()
+        ctx_reset.add_cookies.assert_called_once_with(GOOGLE_CONSENT_COOKIES)
+
+        # 2. _switch_to_direct_in_place(preserve_cookies=True vs False)
+        google_cookie = {"name": "NID", "value": "abc", "domain": ".google.com", "path": "/"}
+        other_cookie = {"name": "OTHER", "value": "xyz", "domain": ".example.com", "path": "/"}
+
+        sess_keep = PooledPatchrightSession(proxy_url="socks5://127.0.0.1:40000", headless=True)
+        old_ctx_keep = MagicMock()
+        old_ctx_keep.cookies.return_value = [google_cookie, other_cookie]
+        new_ctx_keep = MagicMock()
+        sess_keep._context = old_ctx_keep
+        sess_keep._browser = MagicMock()
+
+        def _launch_keep():
+            sess_keep._context = new_ctx_keep
+
+        sess_keep._launch_browser_and_context = _launch_keep  # type: ignore[method-assign]
+        sess_keep._switch_to_direct_in_place(preserve_cookies=True)
+        assert sess_keep.proxy_url is None
+        assert new_ctx_keep.add_cookies.call_args_list[0].args[0] == [google_cookie]
+        assert new_ctx_keep.add_cookies.call_args_list[1].args[0] == GOOGLE_CONSENT_COOKIES
+
+        sess_drop = PooledPatchrightSession(proxy_url="socks5://127.0.0.1:40000", headless=True)
+        old_ctx_drop = MagicMock()
+        old_ctx_drop.cookies.return_value = [google_cookie]
+        new_ctx_drop = MagicMock()
+        sess_drop._context = old_ctx_drop
+        sess_drop._browser = MagicMock()
+
+        def _launch_drop():
+            sess_drop._context = new_ctx_drop
+
+        sess_drop._launch_browser_and_context = _launch_drop  # type: ignore[method-assign]
+        sess_drop._switch_to_direct_in_place(preserve_cookies=False)
+        old_ctx_drop.cookies.assert_not_called()
+        new_ctx_drop.add_cookies.assert_not_called()
+
+        # 3. _refresh_warp_tunnel retries once when new_ip == old_ip and logs rotation
+        trace_seq = iter([
+            (True, "104.28.1.1"),
+            (True, "104.28.1.1"),
+            (True, "104.28.2.2"),
+        ])
+        mono_val = {"t": 0.0}
+
+        def _fake_mono() -> float:
+            mono_val["t"] += 0.5
+            return mono_val["t"]
+
+        captured_logs: list[str] = []
+
+        class _ListHandler(logging.Handler):
+            def emit(self, record: logging.LogRecord) -> None:
+                captured_logs.append(self.format(record))
+
+        handler = _ListHandler()
+        scraper_logger = logging.getLogger("flightpulse.scraper")
+        scraper_logger.addHandler(handler)
+        prev_level = scraper_logger.level
+        scraper_logger.setLevel(logging.INFO)
+        try:
+            with (
+                patch.object(scraper_mod.shutil, "which", side_effect=lambda cmd: f"/usr/bin/{cmd}"),
+                patch.object(scraper_mod, "_probe_warp_trace", side_effect=lambda timeout_s=4.0: next(trace_seq)),
+                patch.object(scraper_mod.subprocess, "run", return_value=MagicMock(returncode=0)) as mock_subproc,
+                patch.object(scraper_mod.time, "sleep") as mock_sleep,
+                patch.object(scraper_mod.time, "monotonic", side_effect=_fake_mono),
+            ):
+                ok_rot = _refresh_warp_tunnel(timeout_s=20.0)
+            assert ok_rot is True
+            # 2 cycles * (disconnect + connect) = 4 subprocess calls; 2 sleeps of 3.0s
+            assert mock_subproc.call_count == 4
+            assert mock_sleep.call_args_list == [((3.0,),), ((3.0,),)]
+            assert any("[WARP_REFRESH] old_ip=104.28.1.1 new_ip=104.28.2.2 rotated=True" in m for m in captured_logs)
+        finally:
+            scraper_logger.setLevel(prev_level)
+            scraper_logger.removeHandler(handler)
+
+        # 4. Early abort direct_cheapest_aborted_empty_shell at >=20s when cardsCount==0 and rpc_count==0,
+        #    and NO abort when rpc_count > 0
+        sess_shell = PooledPatchrightSession(proxy_url=None, headless=True)
+        sess_shell._probe_direct_cheapest_state = lambda page: {  # type: ignore[method-assign]
+            "tabFound": False,
+            "ariaSelected": False,
+            "activeLoaders": 1,
+            "cardsCount": 0,
+            "tabHintAria": "",
+            "tabHintText": "",
+            "noCheaper": False,
+            "noFlights": False,
+            "cardSamples": [],
+        }
+        fake_page = MagicMock()
+        # Advance clock past 20s on the 2nd perf_counter call inside the loop
+        t_vals_abort = iter([0.0, 21.0, 21.5, 22.0])
+        with patch.object(scraper_mod.time, "perf_counter", side_effect=lambda: next(t_vals_abort, 25.0)):
+            st_abort, _, _, _, _ = sess_shell._wait_for_direct_cheapest_settled(
+                fake_page,
+                t_goto=0.0,
+                max_wait_s=35.0,
+                rpc_count_fn=lambda: 0,
+            )
+        assert st_abort == "direct_cheapest_aborted_empty_shell"
+
+        t_vals_rpc = iter([0.0, 21.0, 36.0, 36.5])
+        with patch.object(scraper_mod.time, "perf_counter", side_effect=lambda: next(t_vals_rpc, 40.0)):
+            st_rpc, _, _, _, _ = sess_shell._wait_for_direct_cheapest_settled(
+                fake_page,
+                t_goto=0.0,
+                max_wait_s=35.0,
+                rpc_count_fn=lambda: 1,
+            )
+        assert st_rpc == "direct_cheapest_timeout"
+
+        # 5. Recalibrated estimate_destination_shard_weight
+        assert estimate_destination_shard_weight({"active_slot_count": 10, "gl": "MX", "origin_airports": ["MEX", "NLU"], "destination_airports": ["MAD"]}) == 10.0  # 2 pairs -> 1.00
+        assert estimate_destination_shard_weight({"active_slot_count": 10, "gl": "MX", "origin_airports": ["MEX", "NLU"], "destination_airports": ["MAD", "BCN"]}) == 10.0  # 4 pairs -> 1.00
+        assert estimate_destination_shard_weight({"active_slot_count": 10, "gl": "MX", "origin_airports": ["MEX", "NLU"], "destination_airports": ["LHR", "LGW", "STN", "LTN", "LCY"]}) == 11.2  # 10 pairs -> 1.12
+        assert estimate_destination_shard_weight({"active_slot_count": 10, "gl": "MX", "origin_airports": ["MEX", "NLU"], "destination_airports": ["LHR", "LGW", "STN", "LTN", "LCY", "MAN", "EDI"]}) == 12.0  # 14 pairs -> 1.20
+        assert estimate_destination_shard_weight({"active_slot_count": 10, "gl": "MX", "origin_airports": ["MEX", "NLU", "TLC", "GDL"], "destination_airports": ["LHR", "LGW", "STN", "LTN", "LCY"]}) == 13.0  # 20 pairs -> cap 1.30
+
+        return "Phase 5B cookie preservation + WARP rotation + empty_shell abort + shard weight OK"
+
+    measure("42. unit_phase5b_fixes", _phase5b_test)
+
+
 def print_summary_table() -> None:
     print("\n" + "=" * 108)
     print(f"{'ACTION':<38} | {'TIME (ms)':>10} | {'SQL':>5} | {'CONNS':>5} | {'STATUS':<6} | {'DETAIL'}")
@@ -3602,6 +3746,7 @@ def main() -> int:
     bench_39_scraper_early_price_stability()
     bench_40_warp_reconnect_and_error_diagnostics()
     bench_41_fail_fast_block_diagnostics_and_tier3_skip()
+    bench_42_phase5b_cookie_warp_empty_shell_and_weight()
     print_summary_table()
     return 0
 

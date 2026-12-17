@@ -657,6 +657,41 @@ def classify_scrape_failure_reason(
     return "empty_dom"
 
 
+def _probe_warp_trace(timeout_s: float = 4.0) -> tuple[bool, Optional[str]]:
+    """
+    Query Cloudflare's trace endpoint over the local WARP SOCKS5 proxy (`127.0.0.1:40000`)
+    and return `(warp_on, exit_ip)`.
+    """
+    if shutil.which("curl") is None:
+        return False, None
+    max_t = max(1, int(round(timeout_s)))
+    try:
+        proc = subprocess.run(
+            [
+                "curl",
+                "-fsS",
+                "--max-time",
+                str(max_t),
+                "--socks5-hostname",
+                "127.0.0.1:40000",
+                "https://www.cloudflare.com/cdn-cgi/trace",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=float(max_t) + 2.0,
+            check=False,
+        )
+        if proc.returncode != 0:
+            return False, None
+        out = proc.stdout or ""
+        warp_on = "warp=on" in out
+        m_ip = re.search(r"^ip=([^\s]+)", out, re.MULTILINE)
+        exit_ip = m_ip.group(1).strip() if m_ip else None
+        return warp_on, exit_ip
+    except Exception:
+        return False, None
+
+
 def _refresh_warp_tunnel(timeout_s: float = 15.0) -> bool:
     """
     Attempt to refresh the local Cloudflare WARP SOCKS5 tunnel via `warp-cli`.
@@ -665,53 +700,68 @@ def _refresh_warp_tunnel(timeout_s: float = 15.0) -> bool:
     if shutil.which("warp-cli") is None:
         return False
 
+    has_curl = shutil.which("curl") is not None
+    old_ip: Optional[str] = None
+    if has_curl:
+        _, old_ip = _probe_warp_trace(timeout_s=4.0)
+
     deadline = time.monotonic() + max(5.0, float(timeout_s))
-    try:
-        subprocess.run(
-            ["warp-cli", "--accept-tos", "disconnect"],
-            capture_output=True,
-            text=True,
-            timeout=5.0,
-            check=False,
-        )
-        time.sleep(2.0)
-        subprocess.run(
-            ["warp-cli", "--accept-tos", "connect"],
-            capture_output=True,
-            text=True,
-            timeout=8.0,
-            check=False,
-        )
-    except Exception:
+
+    def _cycle_warp_cli() -> bool:
+        try:
+            subprocess.run(
+                ["warp-cli", "--accept-tos", "disconnect"],
+                capture_output=True,
+                text=True,
+                timeout=5.0,
+                check=False,
+            )
+            time.sleep(3.0)
+            subprocess.run(
+                ["warp-cli", "--accept-tos", "connect"],
+                capture_output=True,
+                text=True,
+                timeout=8.0,
+                check=False,
+            )
+            return True
+        except Exception:
+            return False
+
+    if not _cycle_warp_cli():
         return False
 
-    has_curl = shutil.which("curl") is not None
+    retried_same_ip = False
     while time.monotonic() < deadline:
         if has_curl:
-            try:
-                proc = subprocess.run(
-                    [
-                        "curl",
-                        "-fsS",
-                        "--max-time",
-                        "5",
-                        "--socks5-hostname",
-                        "127.0.0.1:40000",
-                        "https://www.cloudflare.com/cdn-cgi/trace",
-                    ],
-                    capture_output=True,
-                    text=True,
-                    timeout=6.0,
-                    check=False,
+            warp_on, new_ip = _probe_warp_trace(timeout_s=4.0)
+            if warp_on:
+                if (
+                    old_ip is not None
+                    and new_ip == old_ip
+                    and not retried_same_ip
+                    and (time.monotonic() + 4.0) < deadline
+                ):
+                    retried_same_ip = True
+                    if not _cycle_warp_cli():
+                        return False
+                    continue
+                rotated = old_ip is not None and new_ip is not None and new_ip != old_ip
+                logger.info(
+                    "[WARP_REFRESH] old_ip=%s new_ip=%s rotated=%s",
+                    old_ip or "unknown",
+                    new_ip or "unknown",
+                    rotated,
                 )
-                if proc.returncode == 0 and "warp=on" in (proc.stdout or ""):
-                    return True
-            except Exception:
-                pass
+                return True
         else:
             from src.config import is_proxy_reachable
 
             if is_proxy_reachable("socks5://127.0.0.1:40000", timeout=1.5):
+                logger.info(
+                    "[WARP_REFRESH] old_ip=%s new_ip=unknown rotated=False",
+                    old_ip or "unknown",
+                )
                 return True
         time.sleep(1.0)
     return False
@@ -731,8 +781,8 @@ class PooledPatchrightSession:
         self._context: Any = None
         self._warp_reconnect_attempts: int = 0
         self._last_warp_reconnect_ts: float = 0.0
-        self._max_warp_reconnects: int = 2
-        self._warp_reconnect_cooldown_s: float = 120.0
+        self._max_warp_reconnects: int = 3
+        self._warp_reconnect_cooldown_s: float = 90.0
         self._last_diag: dict[str, Any] = {}
         self._last_stability_telemetry: Optional[str] = None
 
@@ -869,15 +919,31 @@ class PooledPatchrightSession:
         self._launch_browser_and_context()
         return True
 
-    def _switch_to_direct_in_place(self) -> None:
+    def _switch_to_direct_in_place(self, preserve_cookies: bool = True) -> None:
         """Close a failing proxy browser and re-open one reusable direct browser on this session."""
         logger.warning(
             "Proxy %s failed or was blocked; switching pooled browser session in-place to direct connection.",
             redact_proxy_for_log(self.proxy_url),
         )
+        saved_google_cookies: list[dict[str, Any]] = []
+        if preserve_cookies and self._context is not None:
+            try:
+                all_cookies = self._context.cookies() or []
+                saved_google_cookies = [
+                    c for c in all_cookies
+                    if isinstance(c, dict) and "google.com" in str(c.get("domain") or "").lower()
+                ]
+            except Exception:
+                saved_google_cookies = []
         self._close_browser_and_context()
         self.proxy_url = None
         self._launch_browser_and_context()
+        if preserve_cookies and saved_google_cookies and self._context is not None:
+            try:
+                self._context.add_cookies(saved_google_cookies)
+                self._context.add_cookies(GOOGLE_CONSENT_COOKIES)
+            except Exception:
+                pass
 
     def start(self) -> "PooledPatchrightSession":
         """Start Patchright and create a stealth browser context with route blocking."""
@@ -910,15 +976,14 @@ class PooledPatchrightSession:
 
     def reset_for_new_destination(self) -> None:
         """
-        Clear cookies & storage between destinations while re-injecting the Google
-        `SOCS` consent cookie so consent walls never render.
+        Re-inject the Google `SOCS` consent cookie between destinations while preserving
+        existing Google session cookies to avoid cold cookie-jar penalties.
         """
         if not self._context:
             return
         try:
-            self._context.clear_cookies()
             self._context.add_cookies(GOOGLE_CONSENT_COOKIES)
-            logger.debug("Cleared browser cookies and re-injected Google SOCS consent cookie.")
+            logger.debug("Re-injected Google SOCS consent cookie (preserving existing cookies).")
         except Exception as exc:
             logger.warning("Failed to reset cookies between destinations: %s", exc)
 
@@ -1107,6 +1172,13 @@ class PooledPatchrightSession:
                         bodyLower.includes('no cheaper options') ||
                         bodyLower.includes('no cheaper flights')
                     );
+                    const noFlights = (
+                        bodyLower.includes('no hay vuelos') ||
+                        bodyLower.includes('no se encontraron vuelos') ||
+                        bodyLower.includes('no flights found') ||
+                        bodyLower.includes('no results') ||
+                        bodyLower.includes('sin vuelos')
+                    );
 
                     const allCards = Array.from(document.querySelectorAll('li.pIav2d'));
                     const visCards = allCards.filter(c => c.offsetParent !== null);
@@ -1126,6 +1198,7 @@ class PooledPatchrightSession:
                         tabHintAria,
                         tabHintText,
                         noCheaper,
+                        noFlights,
                         cardSamples,
                     };
                 }"""
@@ -1142,6 +1215,7 @@ class PooledPatchrightSession:
             "tabHintAria": "",
             "tabHintText": "",
             "noCheaper": False,
+            "noFlights": False,
             "cardSamples": [],
         }
 
@@ -1151,6 +1225,7 @@ class PooledPatchrightSession:
         t_goto: float,
         max_wait_s: float = 35.0,
         abort_check: Optional[Callable[[], Optional[str]]] = None,
+        rpc_count_fn: Optional[Callable[[], int]] = None,
     ) -> tuple[str, Optional[float], int, int, float]:
         """
         Wait deterministically (400 ms poll, 35.0 s hard cap) until `activeLoaders == 0`,
@@ -1265,6 +1340,21 @@ class PooledPatchrightSession:
                 prev_confirm_min = None
 
             no_cheaper = bool(probe.get("noCheaper"))
+            no_flights = bool(probe.get("noFlights"))
+            if (
+                wait_elapsed >= 20.0
+                and cards_count == 0
+                and (dom_min_price is None or dom_min_price <= 0)
+                and (hp is None or hp <= 0)
+                and (last_tab_hint is None or last_tab_hint <= 0)
+                and rpc_count_fn is not None
+                and rpc_count_fn() == 0
+                and not no_cheaper
+                and not no_flights
+            ):
+                final_status = "direct_cheapest_aborted_empty_shell"
+                break
+
             at_deadline = now >= hard_deadline
             should_exit, status_reason = evaluate_direct_cheapest_state(
                 aria_selected=effective_aria_selected,
@@ -1437,6 +1527,7 @@ class PooledPatchrightSession:
         page.set_default_timeout(15000)
         rpc_cheapest_offers: list[FlightOffer] = []
         rpc_payload_counter = {"count": 0}
+        rpc_seen_counter = {"count": 0}
         rpc_error_statuses: list[int] = []
         main_http_status: Optional[int] = None
         retry_with_explicit_curr = False
@@ -1470,6 +1561,7 @@ class PooledPatchrightSession:
             try:
                 resp_url = response.url
                 if "FlightsFrontendService/GetShoppingResults" in resp_url or "batchexecute" in resp_url:
+                    rpc_seen_counter["count"] += 1
                     status_code = int(response.status)
                     if status_code >= 400:
                         if len(rpc_error_statuses) < 5 and (
@@ -1594,6 +1686,7 @@ class PooledPatchrightSession:
                     t_goto=t_goto,
                     max_wait_s=35.0,
                     abort_check=_abort_if_blocked,
+                    rpc_count_fn=lambda: rpc_seen_counter["count"],
                 )
             )
 
@@ -1848,6 +1941,13 @@ class PooledPatchrightSession:
                         bodyLower.includes('no hay vuelos más baratos') ||
                         bodyLower.includes('no cheaper options') ||
                         bodyLower.includes('no cheaper flights')
+                    );
+                    const noFlights = (
+                        bodyLower.includes('no hay vuelos') ||
+                        bodyLower.includes('no se encontraron vuelos') ||
+                        bodyLower.includes('no flights found') ||
+                        bodyLower.includes('no results') ||
+                        bodyLower.includes('sin vuelos')
                     );
 
                     const cards = Array.from(document.querySelectorAll('li.pIav2d'));
@@ -2967,7 +3067,9 @@ def scrape_date_slot(
             # Tier 2B: Switch pooled session in-place to direct if proxy yielded 0 results or failed
             if session_to_use.proxy_url is not None:
                 try:
-                    session_to_use._switch_to_direct_in_place()
+                    last_reason = (getattr(session_to_use, "_last_diag", None) or {}).get("reason") or ""
+                    preserve_cookies = last_reason not in HARD_BLOCK_REASONS
+                    session_to_use._switch_to_direct_in_place(preserve_cookies=preserve_cookies)
                     active_proxy = None
                     proxy_failed = True
                     direct_res = session_to_use._scrape_slot_once(target_url, gl=gl_eff)
