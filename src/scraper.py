@@ -27,7 +27,7 @@ import shutil
 import subprocess
 import time
 from dataclasses import asdict, dataclass, field
-from typing import Any, Optional, Sequence
+from typing import Any, Callable, Optional, Sequence
 from urllib.parse import parse_qs, urlparse
 
 try:
@@ -606,11 +606,18 @@ def _is_proxy_or_tunnel_error(exc: Exception) -> bool:
     return any(m in msg for m in markers)
 
 
+HARD_BLOCK_REASONS: frozenset[str] = frozenset(
+    {"captcha_sorry", "consent_wall", "http_429", "http_403", "rpc_429", "rpc_403"}
+)
+
+
 def classify_scrape_failure_reason(
     final_url: str = "",
     title: str = "",
     error: Optional[BaseException | str] = None,
     cards_count: int = 0,
+    http_status: Optional[int] = None,
+    rpc_statuses: Optional[Sequence[int]] = None,
 ) -> str:
     """Classify a failed scrape attempt into a concise diagnostic reason tag."""
     url_l = (final_url or "").lower()
@@ -632,6 +639,15 @@ def classify_scrape_failure_reason(
         or "antes de ir a" in title_l
     ):
         return "consent_wall"
+    if http_status == 429:
+        return "http_429"
+    if http_status == 403:
+        return "http_403"
+    rpc_set = set(rpc_statuses or ())
+    if 429 in rpc_set:
+        return "rpc_429"
+    if 403 in rpc_set:
+        return "rpc_403"
     if error is not None:
         if "timeout" in err_type.lower() or "timeout" in err_str or "timed out" in err_str:
             return "nav_timeout"
@@ -717,7 +733,7 @@ class PooledPatchrightSession:
         self._last_warp_reconnect_ts: float = 0.0
         self._max_warp_reconnects: int = 2
         self._warp_reconnect_cooldown_s: float = 120.0
-        self._last_diag: dict[str, str] = {}
+        self._last_diag: dict[str, Any] = {}
         self._last_stability_telemetry: Optional[str] = None
 
     def _launch_browser_and_context(self) -> None:
@@ -793,6 +809,10 @@ class PooledPatchrightSession:
                     else:
                         raise
 
+        self._create_context_on_browser()
+
+    def _create_context_on_browser(self) -> None:
+        """Create a fresh stealth BrowserContext with consent cookies and route blocking."""
         self._context = self._browser.new_context(
             no_viewport=True,
             locale="es-MX",
@@ -800,6 +820,19 @@ class PooledPatchrightSession:
         )
         self._context.add_cookies(GOOGLE_CONSENT_COOKIES)
         self._context.route("**/*", self._handle_route)
+
+    def _recycle_context_in_place(self) -> None:
+        """Close the current BrowserContext and open a clean one on the same browser process."""
+        if self._browser is None:
+            self._launch_browser_and_context()
+            return
+        if self._context is not None:
+            try:
+                self._context.close()
+            except Exception:
+                pass
+            self._context = None
+        self._create_context_on_browser()
 
     def _close_browser_and_context(self) -> None:
         for resource in (self._context, self._browser):
@@ -1117,6 +1150,7 @@ class PooledPatchrightSession:
         page: Any,
         t_goto: float,
         max_wait_s: float = 35.0,
+        abort_check: Optional[Callable[[], Optional[str]]] = None,
     ) -> tuple[str, Optional[float], int, int, float]:
         """
         Wait deterministically (400 ms poll, 35.0 s hard cap) until `activeLoaders == 0`,
@@ -1148,6 +1182,13 @@ class PooledPatchrightSession:
 
         while True:
             probe = self._probe_direct_cheapest_state(page)
+            cards_count = int(probe.get("cardsCount") or 0)
+            if cards_count == 0 and abort_check is not None:
+                abort_reason = abort_check()
+                if abort_reason:
+                    final_status = f"direct_cheapest_aborted_{abort_reason}"
+                    break
+
             now = time.perf_counter()
             wait_elapsed = now - t_wait_start
             goto_elapsed = now - t_goto
@@ -1179,7 +1220,6 @@ class PooledPatchrightSession:
 
             active_loaders = int(probe.get("activeLoaders") or 0)
             last_active_loaders = active_loaders
-            cards_count = int(probe.get("cardsCount") or 0)
 
             expected_currency = getattr(self, "_active_expected_currency", None)
             hp = parse_tab_hint_price(
@@ -1388,25 +1428,61 @@ class PooledPatchrightSession:
             "title": "",
             "reason": "",
             "via": redact_proxy_for_log(self.proxy_url),
+            "http_status": None,
+            "rpc_statuses": [],
+            "body_hint": "",
         }
 
         page = self._context.new_page()
         page.set_default_timeout(15000)
         rpc_cheapest_offers: list[FlightOffer] = []
         rpc_payload_counter = {"count": 0}
+        rpc_error_statuses: list[int] = []
+        main_http_status: Optional[int] = None
         retry_with_explicit_curr = False
         result_out: Optional[SlotScrapeResult] = None
+
+        def _read_body_hint(p: Any) -> str:
+            try:
+                raw_text = p.evaluate(
+                    "() => (document.body && document.body.innerText) ? document.body.innerText : ''"
+                )
+                return re.sub(r"\s+", " ", str(raw_text or "")).strip()[:120]
+            except Exception:
+                return ""
+
+        def _abort_if_blocked() -> Optional[str]:
+            try:
+                u_low = (page.url or "").lower()
+                if "/sorry/" in u_low or "sorry.google" in u_low:
+                    return "captcha_sorry"
+                if "consent.google" in u_low:
+                    return "consent_wall"
+            except Exception:
+                pass
+            if 429 in rpc_error_statuses:
+                return "rpc_429"
+            if 403 in rpc_error_statuses:
+                return "rpc_403"
+            return None
 
         def _on_response(response: Any) -> None:
             try:
                 resp_url = response.url
-                if ("FlightsFrontendService/GetShoppingResults" in resp_url or "batchexecute" in resp_url) and response.status == 200:
-                    body = response.text()
-                    if body and len(body) > 200:
-                        rpc_payload_counter["count"] += 1
-                    parsed_rpc = parse_shopping_rpc_response(body, expected_currency=expected_curr)
-                    if parsed_rpc:
-                        rpc_cheapest_offers.extend(parsed_rpc)
+                if "FlightsFrontendService/GetShoppingResults" in resp_url or "batchexecute" in resp_url:
+                    status_code = int(response.status)
+                    if status_code >= 400:
+                        if len(rpc_error_statuses) < 5 and (
+                            not rpc_error_statuses or rpc_error_statuses[-1] != status_code
+                        ):
+                            rpc_error_statuses.append(status_code)
+                    elif status_code == 200:
+                        body = response.text()
+                        if body and len(body) > 200:
+                            rpc_payload_counter["count"] += 1
+                        parsed_rpc = parse_shopping_rpc_response(body, expected_currency=expected_curr)
+                        if parsed_rpc:
+                            rpc_cheapest_offers.extend(parsed_rpc)
             except Exception:
                 pass
 
@@ -1414,7 +1490,37 @@ class PooledPatchrightSession:
 
         try:
             t_goto = time.perf_counter()
-            page.goto(target_url, wait_until="domcontentloaded", timeout=NAVIGATION_TIMEOUT_MS)
+            nav_response = page.goto(target_url, wait_until="domcontentloaded", timeout=NAVIGATION_TIMEOUT_MS)
+            main_http_status = nav_response.status if nav_response is not None else None
+
+            early_url = target_url
+            early_title = ""
+            try:
+                early_url = page.url or target_url
+            except Exception:
+                pass
+            try:
+                early_title = page.title() or ""
+            except Exception:
+                pass
+            early_reason = classify_scrape_failure_reason(
+                final_url=early_url,
+                title=early_title,
+                http_status=main_http_status,
+                rpc_statuses=rpc_error_statuses,
+            )
+            if early_reason in HARD_BLOCK_REASONS:
+                self._last_diag = {
+                    "final_url": early_url,
+                    "title": early_title,
+                    "reason": early_reason,
+                    "via": redact_proxy_for_log(self.proxy_url),
+                    "http_status": main_http_status,
+                    "rpc_statuses": list(rpc_error_statuses),
+                    "body_hint": _read_body_hint(page),
+                }
+                return None
+
             self._dismiss_consent_if_present(page)
 
             if self.proxy_url is not None:
@@ -1483,7 +1589,12 @@ class PooledPatchrightSession:
             # ------------------------------------------------------------------
             self._active_expected_currency = expected_curr
             cheapest_tab_status, tab_hint_price, active_loaders, tab_clicks, loaders_time_s = (
-                self._wait_for_direct_cheapest_settled(page, t_goto=t_goto, max_wait_s=35.0)
+                self._wait_for_direct_cheapest_settled(
+                    page,
+                    t_goto=t_goto,
+                    max_wait_s=35.0,
+                    abort_check=_abort_if_blocked,
+                )
             )
 
             mismatch_curr = self._detect_page_currency_mismatch(page, html_content, expected_curr)
@@ -1612,8 +1723,17 @@ class PooledPatchrightSession:
             self._last_diag = {
                 "final_url": diag_url,
                 "title": diag_title,
-                "reason": classify_scrape_failure_reason(diag_url, diag_title, error=exc),
+                "reason": classify_scrape_failure_reason(
+                    diag_url,
+                    diag_title,
+                    error=exc,
+                    http_status=main_http_status,
+                    rpc_statuses=rpc_error_statuses,
+                ),
                 "via": redact_proxy_for_log(self.proxy_url),
+                "http_status": main_http_status,
+                "rpc_statuses": list(rpc_error_statuses),
+                "body_hint": _read_body_hint(page),
             }
             raise
         finally:
@@ -1637,15 +1757,32 @@ class PooledPatchrightSession:
                     "final_url": diag_url,
                     "title": diag_title,
                     "reason": classify_scrape_failure_reason(
-                        diag_url, diag_title, error=None, cards_count=diag_cards
+                        diag_url,
+                        diag_title,
+                        error=None,
+                        cards_count=diag_cards,
+                        http_status=main_http_status,
+                        rpc_statuses=rpc_error_statuses,
                     ),
                     "via": redact_proxy_for_log(self.proxy_url),
+                    "http_status": main_http_status,
+                    "rpc_statuses": list(rpc_error_statuses),
+                    "body_hint": _read_body_hint(page),
                 }
             self._active_expected_currency = None
             try:
                 page.close()
             except Exception:
                 pass
+            if (
+                result_out is None
+                and not retry_with_explicit_curr
+                and self._last_diag.get("reason") in HARD_BLOCK_REASONS
+            ):
+                try:
+                    self._recycle_context_in_place()
+                except Exception:
+                    pass
         if retry_with_explicit_curr:
             explicit_url = normalize_flights_url(url, tfu=CHEAPEST_TFU, gl=gl_eff, curr=expected_curr)
             return self._scrape_slot_once(explicit_url, gl=gl_eff, _currency_retry=True)
@@ -2692,12 +2829,27 @@ def scrape_date_slot(
     def _fmt_hint(val: Optional[float]) -> str:
         return f"${val:,.0f}" if val is not None and val > 0 else "N/A"
 
+    def _format_diag_suffix(diag: dict[str, Any], gl_val: str, default_via: str) -> str:
+        d_via = diag.get("via") or default_via
+        d_http = diag.get("http_status")
+        http_s = str(d_http) if d_http is not None else "N/A"
+        d_rpc = diag.get("rpc_statuses") or []
+        rpc_s = ",".join(str(x) for x in d_rpc) if d_rpc else "none"
+        d_reason = diag.get("reason") or "empty_dom"
+        d_title = sanitize_log_text((diag.get("title") or "")[:60]) or "N/A"
+        d_url = sanitize_log_text((diag.get("final_url") or "")[:120]) or "N/A"
+        d_body = sanitize_log_text((diag.get("body_hint") or "")[:120]) or "N/A"
+        return (
+            f"[gl={gl_val}, via={d_via}, http={http_s}, rpc={rpc_s}, "
+            f"reason={d_reason}, title={d_title}, final_url={d_url}, body={d_body}]"
+        )
+
     # Tier 1 & 2: Pooled Patchright Browser Execution
     session_to_use = pooled_session
     own_session = False
     active_proxy: Optional[str] = session_to_use.proxy_url if session_to_use is not None else proxy_url
     proxy_failed = False
-    init_diag: dict[str, str] = {}
+    init_diag: dict[str, Any] = {}
 
     if session_to_use is None:
         try:
@@ -2763,12 +2915,20 @@ def scrape_date_slot(
 
             # Tier 2A: Refresh WARP tunnel once before downgrading permanently to direct
             if session_to_use.proxy_url is not None and redact_proxy_for_log(session_to_use.proxy_url) == "warp":
+                warp_diag1 = dict(getattr(session_to_use, "_last_diag", None) or {})
+                logger.warning(
+                    "[WARP_FAIL_DIAG] %sattempt=1 %s",
+                    slot_tag,
+                    _format_diag_suffix(warp_diag1, gl_eff, "warp"),
+                )
+                warp_attempt2_ran = False
                 try:
                     if session_to_use._try_refresh_warp_in_place():
                         logger.warning(
                             "%sWARP yielded no offers or errored; refreshed WARP tunnel and retrying on warp.",
                             slot_tag,
                         )
+                        warp_attempt2_ran = True
                         warp_res = session_to_use._scrape_slot_once(target_url, gl=gl_eff)
                         active_proxy = session_to_use.proxy_url
                         if warp_res and warp_res.cheapest_tab_price > 0:
@@ -2796,6 +2956,13 @@ def scrape_date_slot(
                             return warp_res
                 except Exception as warp_retry_exc:
                     logger.debug("%sWARP refresh retry error: %s", slot_tag, sanitize_log_text(warp_retry_exc))
+                if warp_attempt2_ran:
+                    warp_diag2 = dict(getattr(session_to_use, "_last_diag", None) or {})
+                    logger.warning(
+                        "[WARP_FAIL_DIAG] %sattempt=2 %s",
+                        slot_tag,
+                        _format_diag_suffix(warp_diag2, gl_eff, "warp"),
+                    )
 
             # Tier 2B: Switch pooled session in-place to direct if proxy yielded 0 results or failed
             if session_to_use.proxy_url is not None:
@@ -2838,52 +3005,53 @@ def scrape_date_slot(
                 except Exception:
                     pass
 
-    # Tier 3A: curl_cffi TLS-impersonated SSR `ds:1` extraction (respects active channel; never retries a failed proxy)
-    tier3_proxy = None if proxy_failed else active_proxy
-    ssr_result = scrape_via_curl_cffi_ssr(target_url, proxy_url=tier3_proxy)
-    if ssr_result is None and tier3_proxy is not None:
-        ssr_result = scrape_via_curl_cffi_ssr(target_url, proxy_url=None)
-    if ssr_result and ssr_result.cheapest_tab_price > 0:
-        elapsed = time.perf_counter() - start_ts
-        logger.info(
-            "%sgl=%s, status=tier3_curl_cffi, loaders_time_s=%.2f, Cheapest=$%s, Best=$%s, tab_hint=N/A",
-            slot_tag,
-            gl_eff,
-            elapsed,
-            f"{ssr_result.cheapest_tab_price:,.0f}",
-            f"{(ssr_result.best_tab_price or ssr_result.cheapest_tab_price):,.0f}",
-        )
-        return ssr_result
-
-    # Tier 3B: fast-flights / primp fallback (respects active channel; never retries a failed proxy)
-    ff_result = scrape_via_fast_flights_fallback(target_url, proxy_url=tier3_proxy)
-    if ff_result is None and tier3_proxy is not None:
-        ff_result = scrape_via_fast_flights_fallback(target_url, proxy_url=None)
-    if ff_result and ff_result.cheapest_tab_price > 0:
-        elapsed = time.perf_counter() - start_ts
-        logger.info(
-            "%sgl=%s, status=tier3_fast_flights, loaders_time_s=%.2f, Cheapest=$%s, Best=$%s, tab_hint=N/A",
-            slot_tag,
-            gl_eff,
-            elapsed,
-            f"{ff_result.cheapest_tab_price:,.0f}",
-            f"{(ff_result.best_tab_price or ff_result.cheapest_tab_price):,.0f}",
-        )
-        return ff_result
-
-    diag_via = init_diag.get("via") or redact_proxy_for_log(active_proxy)
-    diag_final_url = sanitize_log_text((init_diag.get("final_url") or "")[:120]) or "N/A"
-    diag_title = sanitize_log_text((init_diag.get("title") or "")[:60]) or "N/A"
     diag_reason = init_diag.get("reason") or "empty_dom"
+    if proxy_failed and diag_reason in HARD_BLOCK_REASONS:
+        logger.warning(
+            "%sSkipping Tier 3 fallback on direct after hard block (gl=%s, reason=%s)",
+            slot_tag,
+            gl_eff,
+            diag_reason,
+        )
+    else:
+        # Tier 3A: curl_cffi TLS-impersonated SSR `ds:1` extraction (respects active channel; never retries a failed proxy)
+        tier3_proxy = None if proxy_failed else active_proxy
+        ssr_result = scrape_via_curl_cffi_ssr(target_url, proxy_url=tier3_proxy)
+        if ssr_result is None and tier3_proxy is not None:
+            ssr_result = scrape_via_curl_cffi_ssr(target_url, proxy_url=None)
+        if ssr_result and ssr_result.cheapest_tab_price > 0:
+            elapsed = time.perf_counter() - start_ts
+            logger.info(
+                "%sgl=%s, status=tier3_curl_cffi, loaders_time_s=%.2f, Cheapest=$%s, Best=$%s, tab_hint=N/A",
+                slot_tag,
+                gl_eff,
+                elapsed,
+                f"{ssr_result.cheapest_tab_price:,.0f}",
+                f"{(ssr_result.best_tab_price or ssr_result.cheapest_tab_price):,.0f}",
+            )
+            return ssr_result
+
+        # Tier 3B: fast-flights / primp fallback (respects active channel; never retries a failed proxy)
+        ff_result = scrape_via_fast_flights_fallback(target_url, proxy_url=tier3_proxy)
+        if ff_result is None and tier3_proxy is not None:
+            ff_result = scrape_via_fast_flights_fallback(target_url, proxy_url=None)
+        if ff_result and ff_result.cheapest_tab_price > 0:
+            elapsed = time.perf_counter() - start_ts
+            logger.info(
+                "%sgl=%s, status=tier3_fast_flights, loaders_time_s=%.2f, Cheapest=$%s, Best=$%s, tab_hint=N/A",
+                slot_tag,
+                gl_eff,
+                elapsed,
+                f"{ff_result.cheapest_tab_price:,.0f}",
+                f"{(ff_result.best_tab_price or ff_result.cheapest_tab_price):,.0f}",
+            )
+            return ff_result
+
     logger.error(
-        "%sAll 3 extraction layers failed to extract prices for URL: %s [gl=%s, via=%s, final_url=%s, title=%s, reason=%s]",
+        "%sAll 3 extraction layers failed to extract prices for URL: %s %s",
         slot_tag,
         url[:100],
-        gl_eff,
-        diag_via,
-        diag_final_url,
-        diag_title,
-        diag_reason,
+        _format_diag_suffix(init_diag, gl_eff, redact_proxy_for_log(active_proxy)),
     )
     return None
 

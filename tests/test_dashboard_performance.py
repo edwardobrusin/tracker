@@ -3410,6 +3410,143 @@ def bench_40_warp_reconnect_and_error_diagnostics() -> None:
     measure("40. unit_warp_reconnect_and_diag", _warp_reconnect_and_diag_test)
 
 
+def bench_41_fail_fast_block_diagnostics_and_tier3_skip() -> None:
+    """Verify Phase 5A: HTTP/RPC classification, abort_check fail-fast, WARP_FAIL_DIAG, Tier-3 skip, and context recycle."""
+    def _phase5a_test() -> str:
+        from unittest.mock import MagicMock, patch
+        import logging
+        import time
+        import src.scraper as scraper_mod
+        from src.scraper import (
+            GOOGLE_CONSENT_COOKIES,
+            HARD_BLOCK_REASONS,
+            PooledPatchrightSession,
+            classify_scrape_failure_reason,
+            scrape_date_slot,
+        )
+
+        # 1. classify_scrape_failure_reason() for all new + existing tags
+        assert classify_scrape_failure_reason("https://www.google.com/sorry/index", "About this page", http_status=429) == "captcha_sorry"
+        assert classify_scrape_failure_reason("https://consent.google.com/m", "Before you continue", http_status=403) == "consent_wall"
+        assert classify_scrape_failure_reason("https://www.google.com/travel/flights", "Google", http_status=429) == "http_429"
+        assert classify_scrape_failure_reason("https://www.google.com/travel/flights", "Google", http_status=403) == "http_403"
+        assert classify_scrape_failure_reason("https://www.google.com/travel/flights", "Google", rpc_statuses=[429]) == "rpc_429"
+        assert classify_scrape_failure_reason("https://www.google.com/travel/flights", "Google", rpc_statuses=[403]) == "rpc_403"
+        assert classify_scrape_failure_reason("https://www.google.com/travel/flights", "Google", cards_count=0) == "empty_dom"
+        assert {"captcha_sorry", "consent_wall", "http_429", "http_403", "rpc_429", "rpc_403"} == HARD_BLOCK_REASONS
+
+        # 2. _wait_for_direct_cheapest_settled abort_check cuts on first iteration
+        sess_wait = PooledPatchrightSession(proxy_url=None, headless=True)
+        sess_wait._probe_direct_cheapest_state = lambda page: {  # type: ignore[method-assign]
+            "tabFound": False,
+            "ariaSelected": False,
+            "activeLoaders": 1,
+            "cardsCount": 0,
+            "cardSamples": [],
+            "noCheaper": False,
+        }
+        fake_page = MagicMock()
+        t0 = time.perf_counter()
+        st1, _, _, _, _ = sess_wait._wait_for_direct_cheapest_settled(
+            fake_page, t_goto=t0, max_wait_s=35.0, abort_check=lambda: "rpc_429"
+        )
+        assert st1 == "direct_cheapest_aborted_rpc_429"
+        assert (time.perf_counter() - t0) < 1.0
+        st2, _, _, _, _ = sess_wait._wait_for_direct_cheapest_settled(
+            fake_page, t_goto=t0, max_wait_s=35.0, abort_check=lambda: "captcha_sorry"
+        )
+        assert st2 == "direct_cheapest_aborted_captcha_sorry"
+        fake_page.wait_for_timeout.assert_not_called()
+
+        # 3. scrape_date_slot logs [WARP_FAIL_DIAG] and skips Tier 3 on direct hard block
+        warp_proxy = "socks5://127.0.0.1:40000"
+        sess_diag = PooledPatchrightSession(proxy_url=warp_proxy, headless=True)
+        sess_diag._context = object()
+        sess_diag._browser = object()
+        attempt_counter = {"n": 0}
+
+        def _fake_scrape_diag(url: str, gl: Optional[str] = None, _currency_retry: bool = False):
+            attempt_counter["n"] += 1
+            via = "warp" if sess_diag.proxy_url is not None else "direct"
+            reason = "http_429" if via == "warp" else "captcha_sorry"
+            sess_diag._last_diag = {
+                "final_url": "https://www.google.com/sorry/index" if reason == "captcha_sorry" else url,
+                "title": "Blocked",
+                "reason": reason,
+                "via": via,
+                "http_status": 429 if reason == "http_429" else 200,
+                "rpc_statuses": [429] if reason == "http_429" else [],
+                "body_hint": "Our systems have detected unusual traffic",
+            }
+            return None
+
+        sess_diag._scrape_slot_once = _fake_scrape_diag  # type: ignore[method-assign]
+        sess_diag._launch_browser_and_context = lambda: None  # type: ignore[method-assign]
+
+        captured_logs: list[str] = []
+
+        class _ListHandler(logging.Handler):
+            def emit(self, record: logging.LogRecord) -> None:
+                captured_logs.append(self.format(record))
+
+        handler = _ListHandler()
+        scraper_logger = logging.getLogger("flightpulse.scraper")
+        scraper_logger.addHandler(handler)
+        try:
+            with (
+                patch.object(scraper_mod, "_refresh_warp_tunnel", return_value=True),
+                patch.object(scraper_mod, "scrape_via_curl_cffi_ssr") as mock_curl,
+                patch.object(scraper_mod, "scrape_via_fast_flights_fallback") as mock_ff,
+            ):
+                res_diag = scrape_date_slot(
+                    "https://www.google.com/travel/flights?hl=es&curr=MXN",
+                    pooled_session=sess_diag,
+                    date_range_label="2026-05-01 -> 2026-05-08",
+                    gl="MX",
+                )
+            assert res_diag is None
+            mock_curl.assert_not_called()
+            mock_ff.assert_not_called()
+        finally:
+            scraper_logger.removeHandler(handler)
+
+        assert attempt_counter["n"] == 3
+        assert any("[WARP_FAIL_DIAG] [2026-05-01 -> 2026-05-08] attempt=1" in m for m in captured_logs)
+        assert any("[WARP_FAIL_DIAG] [2026-05-01 -> 2026-05-08] attempt=2" in m for m in captured_logs)
+        assert any("Skipping Tier 3 fallback on direct after hard block (gl=MX, reason=captcha_sorry)" in m for m in captured_logs)
+
+        # 4. _recycle_context_in_place invoked after HARD_BLOCK_REASONS and injects GOOGLE_CONSENT_COOKIES
+        sess_rec = PooledPatchrightSession(proxy_url=None, headless=True)
+        old_ctx = MagicMock()
+        new_ctx = MagicMock()
+        mock_browser = MagicMock()
+        mock_browser.new_context.return_value = new_ctx
+        mock_page = MagicMock()
+        mock_page.url = "https://www.google.com/sorry/index"
+        mock_page.title.return_value = "Unusual traffic"
+        mock_page.evaluate.return_value = "Our systems have detected unusual traffic"
+        nav_resp = MagicMock()
+        nav_resp.status = 429
+        mock_page.goto.return_value = nav_resp
+        old_ctx.new_page.return_value = mock_page
+
+        sess_rec._browser = mock_browser
+        sess_rec._context = old_ctx
+
+        res_rec = sess_rec._scrape_slot_once("https://www.google.com/travel/flights?hl=es&curr=MXN", gl="MX")
+        assert res_rec is None
+        assert sess_rec._last_diag["reason"] == "captcha_sorry"
+        assert sess_rec._last_diag["http_status"] == 429
+        old_ctx.close.assert_called_once()
+        mock_browser.new_context.assert_called_once()
+        new_ctx.add_cookies.assert_called_once_with(GOOGLE_CONSENT_COOKIES)
+        assert sess_rec._context is new_ctx
+
+        return "Phase 5A fail-fast + diagnostics + Tier-3 skip + context recycle OK"
+
+    measure("41. unit_phase5a_fail_fast_and_diag", _phase5a_test)
+
+
 def print_summary_table() -> None:
     print("\n" + "=" * 108)
     print(f"{'ACTION':<38} | {'TIME (ms)':>10} | {'SQL':>5} | {'CONNS':>5} | {'STATUS':<6} | {'DETAIL'}")
@@ -3464,6 +3601,7 @@ def main() -> int:
     bench_38_runner_destination_circuit_breaker()
     bench_39_scraper_early_price_stability()
     bench_40_warp_reconnect_and_error_diagnostics()
+    bench_41_fail_fast_block_diagnostics_and_tier3_skip()
     print_summary_table()
     return 0
 
