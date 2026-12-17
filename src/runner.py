@@ -297,6 +297,83 @@ def run_sharded_dispatcher(
     detailed_by_slot_id: dict[int, dict[str, Any]] = {}
     ram_results: list[dict[str, Any]] = []
     ram_failed_slot_ids: list[int] = []
+    failed_for_recovery: list[dict[str, Any]] = []
+
+    def _append_ram_success(
+        s_id: int,
+        d_id: int,
+        s_label: str,
+        slot: dict[str, Any],
+        dest_meta: dict[str, Any],
+        scrape_res: SlotScrapeResult,
+        eff_price: float,
+        tier_key: tuple[str, str],
+    ) -> dict[str, Any]:
+        winning_gl = str(
+            scrape_res.winning_gl or scrape_res.gl or dest_meta["gl"] or DEFAULT_GL
+        ).strip().upper()
+        scraped_at_ts = datetime.datetime.now(datetime.timezone.utc)
+
+        res_dict = scrape_res.to_dict()
+        res_dict["winning_gl"] = winning_gl
+
+        ram_results.append(
+            {
+                "date_slot_id": s_id,
+                "destination_id": d_id,
+                "scraped_at": scraped_at_ts,
+                "cheapest_tab_price": float(eff_price),
+                "best_tab_price": scrape_res.best_tab_price,
+                "cheapest_airline": scrape_res.cheapest_airline,
+                "cheapest_stops": scrape_res.cheapest_stops,
+                "cheapest_duration": scrape_res.cheapest_duration,
+                "cheapest_dep_arr": scrape_res.cheapest_dep_arr,
+                "origin_airport": scrape_res.origin_airport,
+                "destination_airport": scrape_res.destination_airport,
+                "best_airline": scrape_res.best_airline,
+                "best_stops": scrape_res.best_stops,
+                "best_duration": scrape_res.best_duration,
+                "best_origin_airport": scrape_res.best_origin_airport,
+                "best_destination_airport": scrape_res.best_destination_airport,
+                "is_self_transfer": scrape_res.is_self_transfer,
+                "winning_gl": winning_gl,
+                "extraction_source": scrape_res.extraction_source,
+                "raw_top_offers": scrape_res.raw_top_offers,
+                "scrape_dict": res_dict,
+            }
+        )
+
+        winning_route = (
+            f"{scrape_res.origin_airport}->{scrape_res.destination_airport}"
+            if scrape_res.origin_airport and scrape_res.destination_airport
+            else f"{dest_meta.get('origin')}->{dest_meta.get('destination')}"
+        )
+        item_summary = {
+            "slot_id": s_id,
+            "destination_id": d_id,
+            "destination_name": dest_meta.get("name"),
+            "label": s_label,
+            "outbound_date": slot.get("outbound_date"),
+            "return_date": slot.get("return_date"),
+            "status": "OK",
+            "winning_gl": winning_gl,
+            "winning_route": winning_route,
+            "origin_airport": scrape_res.origin_airport,
+            "destination_airport": scrape_res.destination_airport,
+            "cheapest_tab_price": float(eff_price),
+            "best_tab_price": scrape_res.best_tab_price,
+            "cheapest_airline": scrape_res.cheapest_airline,
+            "cheapest_stops": scrape_res.cheapest_stops,
+            "cheapest_duration": scrape_res.cheapest_duration,
+            "is_self_transfer": scrape_res.is_self_transfer,
+            "extraction_source": scrape_res.extraction_source,
+            "cheapest_tab_status": scrape_res.cheapest_tab_status,
+            "network_tier": tier_key[0],
+            "network_channel": tier_key[1],
+            "triggered_alert": False,
+        }
+        detailed_by_slot_id[s_id] = item_summary
+        return item_summary
 
     def _advance_channel(
         current_pos: int,
@@ -515,77 +592,23 @@ def run_sharded_dispatcher(
                     tier_key = (get_proxy_tier(used_channel), redact_account_for_log(get_proxy_account(used_channel)))
                     tier_telemetry[tier_key] += 1
 
-                    winning_gl = str(
-                        scrape_res.winning_gl or scrape_res.gl or dest_meta["gl"] or DEFAULT_GL
-                    ).strip().upper()
-                    scraped_at_ts = datetime.datetime.now(datetime.timezone.utc)
-
-                    res_dict = scrape_res.to_dict()
-                    res_dict["winning_gl"] = winning_gl
-
-                    ram_results.append(
-                        {
-                            "date_slot_id": s_id,
-                            "destination_id": d_id,
-                            "scraped_at": scraped_at_ts,
-                            "cheapest_tab_price": float(eff_price),
-                            "best_tab_price": scrape_res.best_tab_price,
-                            "cheapest_airline": scrape_res.cheapest_airline,
-                            "cheapest_stops": scrape_res.cheapest_stops,
-                            "cheapest_duration": scrape_res.cheapest_duration,
-                            "cheapest_dep_arr": scrape_res.cheapest_dep_arr,
-                            "origin_airport": scrape_res.origin_airport,
-                            "destination_airport": scrape_res.destination_airport,
-                            "best_airline": scrape_res.best_airline,
-                            "best_stops": scrape_res.best_stops,
-                            "best_duration": scrape_res.best_duration,
-                            "best_origin_airport": scrape_res.best_origin_airport,
-                            "best_destination_airport": scrape_res.best_destination_airport,
-                            "is_self_transfer": scrape_res.is_self_transfer,
-                            "winning_gl": winning_gl,
-                            "extraction_source": scrape_res.extraction_source,
-                            "raw_top_offers": scrape_res.raw_top_offers,
-                            "scrape_dict": res_dict,
-                        }
+                    item_summary = _append_ram_success(
+                        s_id=s_id,
+                        d_id=d_id,
+                        s_label=s_label,
+                        slot=slot,
+                        dest_meta=dest_meta,
+                        scrape_res=scrape_res,
+                        eff_price=eff_price,
+                        tier_key=tier_key,
                     )
-
-                    winning_route = (
-                        f"{scrape_res.origin_airport}->{scrape_res.destination_airport}"
-                        if scrape_res.origin_airport and scrape_res.destination_airport
-                        else f"{dest_meta.get('origin')}->{dest_meta.get('destination')}"
-                    )
-                    item_summary = {
-                        "slot_id": s_id,
-                        "destination_id": d_id,
-                        "destination_name": dest_meta.get("name"),
-                        "label": s_label,
-                        "outbound_date": slot.get("outbound_date"),
-                        "return_date": slot.get("return_date"),
-                        "status": "OK",
-                        "winning_gl": winning_gl,
-                        "winning_route": winning_route,
-                        "origin_airport": scrape_res.origin_airport,
-                        "destination_airport": scrape_res.destination_airport,
-                        "cheapest_tab_price": float(eff_price),
-                        "best_tab_price": scrape_res.best_tab_price,
-                        "cheapest_airline": scrape_res.cheapest_airline,
-                        "cheapest_stops": scrape_res.cheapest_stops,
-                        "cheapest_duration": scrape_res.cheapest_duration,
-                        "is_self_transfer": scrape_res.is_self_transfer,
-                        "extraction_source": scrape_res.extraction_source,
-                        "cheapest_tab_status": scrape_res.cheapest_tab_status,
-                        "network_tier": tier_key[0],
-                        "network_channel": tier_key[1],
-                        "triggered_alert": False,
-                    }
                     detailed_results.append(item_summary)
-                    detailed_by_slot_id[s_id] = item_summary
 
                     if progress_callback:
                         progress_callback(
                             processed_count,
                             total_due,
-                            f"Completado {s_label} ({winning_gl}): Más Barato ${eff_price:,.0f} | Mejor ${(scrape_res.best_tab_price or eff_price):,.0f}",
+                            f"Completado {s_label} ({item_summary['winning_gl']}): Más Barato ${eff_price:,.0f} | Mejor ${(scrape_res.best_tab_price or eff_price):,.0f}",
                             item_summary,
                         )
                 else:
@@ -593,6 +616,19 @@ def run_sharded_dispatcher(
                     tier_key = (get_proxy_tier(used_channel), f"{redact_account_for_log(get_proxy_account(used_channel))}_failed")
                     tier_telemetry[tier_key] += 1
                     ram_failed_slot_ids.append(s_id)
+                    if len(failed_for_recovery) < 3:
+                        failed_for_recovery.append(
+                            {
+                                "slot": slot,
+                                "dest_meta": dest_meta,
+                                "dest_gl_pool": dest_gl_pool,
+                                "url": url,
+                                "date_range_label": date_range_label,
+                                "s_id": s_id,
+                                "d_id": d_id,
+                                "s_label": s_label,
+                            }
+                        )
                     fail_summary = {
                         "slot_id": s_id,
                         "destination_id": d_id,
@@ -639,6 +675,7 @@ def run_sharded_dispatcher(
                                 remaining_dest_slots,
                             )
                             circuit_skipped += remaining_dest_slots
+                            failed_for_recovery = [r for r in failed_for_recovery if r["d_id"] != d_id]
                             break
 
                 # Anti-ban jitter between date slots
@@ -646,6 +683,86 @@ def run_sharded_dispatcher(
                     time.sleep(random.uniform(2.5, 4.5))
             if stop_requested:
                 break
+
+        # Final warm-session recovery pass for up to 3 failed slots when budget allows
+        remaining_budget = (
+            (soft_budget_seconds - (time.monotonic() - run_start))
+            if soft_budget_seconds > 0
+            else float("inf")
+        )
+        if (
+            failed_for_recovery
+            and len(failed_for_recovery) <= 3
+            and scraped_ok > 0
+            and not interrupted
+            and remaining_budget >= 180.0
+            and session is not None
+            and stop_reason() is None
+        ):
+            for rec in failed_for_recovery:
+                if stop_reason() is not None:
+                    break
+                rec_s_id = int(rec["s_id"])
+                rec_d_id = int(rec["d_id"])
+                rec_dest_meta = rec["dest_meta"]
+                rec_slot = rec["slot"]
+                rec_label = rec["s_label"]
+                rec_range_label = rec["date_range_label"]
+                rec_res: Optional[SlotScrapeResult] = None
+                rec_channel: Optional[str] = current_channel
+                try:
+                    rec_res = scrape_date_slot_multi_gl(
+                        url=rec["url"],
+                        gl_pool=rec["dest_gl_pool"],
+                        pooled_session=session,
+                        proxy_url=current_channel,
+                        date_range_label=rec_range_label,
+                        should_stop=lambda: stop_reason() is not None,
+                    )
+                    if session is not None and session.proxy_url != current_channel:
+                        current_channel = session.proxy_url
+                        rec_channel = current_channel
+                except (_GracefulShutdown, KeyboardInterrupt):
+                    raise
+                except Exception as rec_exc:
+                    logger.warning(
+                        "[WARM_RECOVERY] Retry failed for slot id=%d (%s): %s",
+                        rec_s_id,
+                        rec_range_label,
+                        sanitize_log_text(rec_exc),
+                    )
+                rec_eff_price = _effective_result_price(rec_res)
+                if rec_res is not None and rec_eff_price is not None and rec_eff_price > 0:
+                    scraped_ok += 1
+                    failed = max(0, failed - 1)
+                    ram_failed_slot_ids = [x for x in ram_failed_slot_ids if x != rec_s_id]
+                    breaker.record_success(rec_channel)
+                    rec_tier_key = (
+                        get_proxy_tier(rec_channel),
+                        redact_account_for_log(get_proxy_account(rec_channel)),
+                    )
+                    tier_telemetry[rec_tier_key] += 1
+                    rec_item_summary = _append_ram_success(
+                        s_id=rec_s_id,
+                        d_id=rec_d_id,
+                        s_label=rec_label,
+                        slot=rec_slot,
+                        dest_meta=rec_dest_meta,
+                        scrape_res=rec_res,
+                        eff_price=rec_eff_price,
+                        tier_key=rec_tier_key,
+                    )
+                    for idx_dr, dr in enumerate(detailed_results):
+                        if dr.get("slot_id") == rec_s_id and dr.get("status") == "FAILED":
+                            detailed_results[idx_dr] = rec_item_summary
+                            break
+                    logger.info(
+                        "[WARM_RECOVERY] Recovered slot id=%d (%s, gl=%s, price=%.0f)",
+                        rec_s_id,
+                        rec_range_label,
+                        rec_item_summary["winning_gl"],
+                        float(rec_eff_price),
+                    )
     except (_GracefulShutdown, KeyboardInterrupt):
         interrupted = True
         logger.warning("Phase 2 interrupted; flushing %d buffered RAM results before exit.", len(ram_results))

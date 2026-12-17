@@ -20,6 +20,7 @@ Architecture:
 
 from __future__ import annotations
 
+import ipaddress
 import logging
 import random
 import re
@@ -692,6 +693,29 @@ def _probe_warp_trace(timeout_s: float = 4.0) -> tuple[bool, Optional[str]]:
         return False, None
 
 
+def _warp_ip_bucket(ip: Optional[str]) -> Optional[str]:
+    """
+    Normalize an IP address into its rotation bucket:
+      - IPv6: `/32` prefix (first 2 exploded 16-bit groups, e.g. `2a09:bac1`)
+      - IPv4: `/24` prefix (first 3 octets, e.g. `104.28.14`)
+      - Invalid or None: `None`
+    """
+    if not ip or not isinstance(ip, str):
+        return None
+    ip_s = ip.strip()
+    if not ip_s:
+        return None
+    try:
+        addr = ipaddress.ip_address(ip_s)
+    except ValueError:
+        return None
+    if isinstance(addr, ipaddress.IPv6Address):
+        parts = addr.exploded.split(":")
+        return ":".join(parts[:2])
+    parts = str(addr).split(".")
+    return ".".join(parts[:3])
+
+
 def _refresh_warp_tunnel(timeout_s: float = 15.0) -> bool:
     """
     Attempt to refresh the local Cloudflare WARP SOCKS5 tunnel via `warp-cli`.
@@ -704,6 +728,7 @@ def _refresh_warp_tunnel(timeout_s: float = 15.0) -> bool:
     old_ip: Optional[str] = None
     if has_curl:
         _, old_ip = _probe_warp_trace(timeout_s=4.0)
+    old_bucket = _warp_ip_bucket(old_ip)
 
     deadline = time.monotonic() + max(5.0, float(timeout_s))
 
@@ -736,9 +761,14 @@ def _refresh_warp_tunnel(timeout_s: float = 15.0) -> bool:
         if has_curl:
             warp_on, new_ip = _probe_warp_trace(timeout_s=4.0)
             if warp_on:
+                new_bucket = _warp_ip_bucket(new_ip)
+                same_bucket = (
+                    old_bucket is not None
+                    and new_bucket is not None
+                    and new_bucket == old_bucket
+                ) or (old_ip is not None and new_ip == old_ip)
                 if (
-                    old_ip is not None
-                    and new_ip == old_ip
+                    same_bucket
                     and not retried_same_ip
                     and (time.monotonic() + 4.0) < deadline
                 ):
@@ -746,12 +776,22 @@ def _refresh_warp_tunnel(timeout_s: float = 15.0) -> bool:
                     if not _cycle_warp_cli():
                         return False
                     continue
-                rotated = old_ip is not None and new_ip is not None and new_ip != old_ip
+                bucket_changed = (
+                    old_bucket is not None
+                    and new_bucket is not None
+                    and new_bucket != old_bucket
+                )
+                rotated = (
+                    bucket_changed
+                    if (old_bucket is not None and new_bucket is not None)
+                    else (old_ip is not None and new_ip is not None and new_ip != old_ip)
+                )
                 logger.info(
-                    "[WARP_REFRESH] old_ip=%s new_ip=%s rotated=%s",
+                    "[WARP_REFRESH] old_ip=%s new_ip=%s rotated=%s bucket_changed=%s",
                     old_ip or "unknown",
                     new_ip or "unknown",
                     rotated,
+                    bucket_changed,
                 )
                 return True
         else:
@@ -759,7 +799,7 @@ def _refresh_warp_tunnel(timeout_s: float = 15.0) -> bool:
 
             if is_proxy_reachable("socks5://127.0.0.1:40000", timeout=1.5):
                 logger.info(
-                    "[WARP_REFRESH] old_ip=%s new_ip=unknown rotated=False",
+                    "[WARP_REFRESH] old_ip=%s new_ip=unknown rotated=False bucket_changed=False",
                     old_ip or "unknown",
                 )
                 return True

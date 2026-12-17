@@ -1913,7 +1913,7 @@ def bench_28_ram_buffer_neon_sleep_and_flush() -> None:
             _runner_mod.PooledPatchrightSession = _DummySession  # type: ignore[assignment,misc]
             _runner_mod.send_telegram_message = lambda html_text: (True, "OK_MOCK")  # type: ignore[assignment]
 
-            def _mock_multi_gl(url: str, gl_pool: Any = None, pooled_session: Any = None, proxy_url: Any = None, date_range_label: str = "") -> SlotScrapeResult:
+            def _mock_multi_gl(url: str, gl_pool: Any = None, pooled_session: Any = None, proxy_url: Any = None, date_range_label: str = "", should_stop: Any = None, **_kwargs: Any) -> SlotScrapeResult:
                 phase2_assertions["db_connected_during_scrape"] = is_db_connected()
                 phase2_assertions["stats_during_scrape"] = connection_stats()
                 return SlotScrapeResult(
@@ -3691,6 +3691,263 @@ def bench_42_phase5b_cookie_warp_empty_shell_and_weight() -> None:
     measure("42. unit_phase5b_fixes", _phase5b_test)
 
 
+def bench_43_phase5c_ipv6_bucket_and_warm_recovery() -> None:
+    """Verify IPv6 /32 WARP bucket rotation and warm-session recovery pass in run_sharded_dispatcher."""
+    def _phase5c_test() -> str:
+        import datetime as _dt
+        import logging
+        from unittest.mock import MagicMock, patch
+        import src.runner as _runner_mod
+        import src.scraper as _scraper_mod
+        from src.scraper import _refresh_warp_tunnel, _warp_ip_bucket
+
+        # 1. _warp_ip_bucket unit checks
+        assert _warp_ip_bucket("2a09:bac1:7680::1") == "2a09:bac1"
+        assert _warp_ip_bucket("2a09:bac1:76c0::1") == "2a09:bac1"
+        assert _warp_ip_bucket("2a09:bac5:1234::9") == "2a09:bac5"
+        assert _warp_ip_bucket("104.28.14.99") == "104.28.14"
+        assert _warp_ip_bucket(None) is None
+        assert _warp_ip_bucket("") is None
+        assert _warp_ip_bucket("not-an-ip") is None
+
+        # 2. _refresh_warp_tunnel retries when IPv6 changes within same /32 until it leaves /32
+        trace_seq = iter([
+            (True, "2a09:bac1:7680::1"),
+            (True, "2a09:bac1:76c0::1"),
+            (True, "2a09:bac5:1234::1"),
+        ])
+        mono_val = {"t": 0.0}
+
+        def _fake_mono() -> float:
+            mono_val["t"] += 0.5
+            return mono_val["t"]
+
+        captured_logs: list[str] = []
+
+        class _ListHandler(logging.Handler):
+            def emit(self, record: logging.LogRecord) -> None:
+                captured_logs.append(self.format(record))
+
+        handler = _ListHandler()
+        scraper_logger = logging.getLogger("flightpulse.scraper")
+        scraper_logger.addHandler(handler)
+        prev_level = scraper_logger.level
+        scraper_logger.setLevel(logging.INFO)
+        try:
+            with (
+                patch.object(_scraper_mod.shutil, "which", side_effect=lambda cmd: f"/usr/bin/{cmd}"),
+                patch.object(_scraper_mod, "_probe_warp_trace", side_effect=lambda timeout_s=4.0: next(trace_seq)),
+                patch.object(_scraper_mod.subprocess, "run", return_value=MagicMock(returncode=0)) as mock_subproc,
+                patch.object(_scraper_mod.time, "sleep"),
+                patch.object(_scraper_mod.time, "monotonic", side_effect=_fake_mono),
+            ):
+                ok_rot = _refresh_warp_tunnel(timeout_s=20.0)
+            assert ok_rot is True
+            assert mock_subproc.call_count == 4
+            assert any(
+                "[WARP_REFRESH] old_ip=2a09:bac1:7680::1 new_ip=2a09:bac5:1234::1 rotated=True bucket_changed=True" in m
+                for m in captured_logs
+            )
+        finally:
+            scraper_logger.setLevel(prev_level)
+            scraper_logger.removeHandler(handler)
+
+        # 3. [WARM_RECOVERY] pass in run_sharded_dispatcher
+        def _make_offer(price: float, gl_code: str = "MX") -> SlotScrapeResult:
+            return SlotScrapeResult(
+                cheapest_tab_price=price,
+                cheapest_airline="TestAir",
+                cheapest_stops="1 escala",
+                cheapest_duration="10 h 00 min",
+                cheapest_dep_arr="08:00 - 18:00",
+                is_self_transfer=False,
+                origin_airport="MEX",
+                destination_airport="MAD",
+                best_tab_price=price + 200.0,
+                gl=gl_code,
+                winning_gl=gl_code,
+            )
+
+        class _FakeSession:
+            def __init__(self, proxy_url: Optional[str] = None) -> None:
+                self.proxy_url = proxy_url
+
+            def start(self) -> "_FakeSession":
+                return self
+
+            def reset_for_new_destination(self) -> None:
+                return None
+
+            def close(self) -> None:
+                return None
+
+        def _make_pkg(slot_ids: list[int]) -> dict[str, Any]:
+            return {
+                "batch_started_at": _dt.datetime(2026, 4, 15, 12, 0, tzinfo=_dt.timezone.utc),
+                "total_active_destinations": 1,
+                "assigned_destinations": [
+                    {"id": 1, "name": "Madrid", "origin": "MEX", "destination": "MAD", "gl": "MX", "gl_pool": "MX"}
+                ],
+                "due_slots": [
+                    {
+                        "id": sid,
+                        "destination_id": 1,
+                        "destination_name": "Madrid",
+                        "origin": "MEX",
+                        "destination": "MAD",
+                        "gl": "MX",
+                        "gl_pool": "MX",
+                        "label": f"Slot-{sid}",
+                        "outbound_date": "2026-10-01",
+                        "return_date": "2026-10-15",
+                        "google_flights_url": f"https://www.google.com/travel/flights?q=slot{sid}",
+                    }
+                    for sid in slot_ids
+                ],
+            }
+
+        orig_runner = {
+            "init_db": _runner_mod.init_db,
+            "fetch_shard_due_work_package": _runner_mod.fetch_shard_due_work_package,
+            "close_db_connection": _runner_mod.close_db_connection,
+            "get_proxy_pool": _runner_mod.get_proxy_pool,
+            "PooledPatchrightSession": _runner_mod.PooledPatchrightSession,
+            "scrape_date_slot_multi_gl": _runner_mod.scrape_date_slot_multi_gl,
+            "flush_shard_results_batch": _runner_mod.flush_shard_results_batch,
+            "evaluate_slot_alert_triggers": _runner_mod.evaluate_slot_alert_triggers,
+            "sleep": _runner_mod.time.sleep,
+        }
+
+        runner_logs: list[str] = []
+
+        class _RunnerListHandler(logging.Handler):
+            def emit(self, record: logging.LogRecord) -> None:
+                runner_logs.append(self.format(record))
+
+        r_handler = _RunnerListHandler()
+        runner_logger = logging.getLogger("flightpulse.runner")
+        runner_logger.addHandler(r_handler)
+        prev_r_level = runner_logger.level
+        runner_logger.setLevel(logging.INFO)
+
+        try:
+            _runner_mod.init_db = lambda *a, **kw: None  # type: ignore[assignment]
+            _runner_mod.close_db_connection = lambda *a, **kw: None  # type: ignore[assignment]
+            _runner_mod.get_proxy_pool = lambda **kwargs: [None]  # type: ignore[assignment]
+            _runner_mod.PooledPatchrightSession = _FakeSession  # type: ignore[assignment,misc]
+            _runner_mod.evaluate_slot_alert_triggers = lambda **kwargs: None  # type: ignore[assignment]
+            _runner_mod.time.sleep = lambda *_a, **_kw: None  # type: ignore[assignment]
+
+            # 3a. Recovers failed slot 101 after slot 102 succeeds when budget >= 180s
+            flushed_a: list[dict[str, Any]] = []
+            calls_a: list[str] = []
+
+            def _fake_scrape_a(**kwargs: Any) -> Optional[SlotScrapeResult]:
+                url = str(kwargs.get("url"))
+                calls_a.append(url)
+                if "slot101" in url and calls_a.count(url) == 1:
+                    return None
+                return _make_offer(13500.0, "MX")
+
+            def _fake_flush_a(*, ram_results: Any, batch_started_at: Any, failed_slot_ids: Any = None) -> dict[str, Any]:
+                flushed_a.append(
+                    {"ram_results": list(ram_results), "failed_slot_ids": list(failed_slot_ids or [])}
+                )
+                return {
+                    "snapshots_inserted": len(ram_results),
+                    "slots_updated": len(ram_results),
+                    "failed_touched": len(failed_slot_ids or []),
+                    "skipped_stale": 0,
+                    "stale_slot_ids": [],
+                }
+
+            _runner_mod.fetch_shard_due_work_package = lambda **kwargs: _make_pkg([101, 102])  # type: ignore[assignment]
+            _runner_mod.scrape_date_slot_multi_gl = _fake_scrape_a  # type: ignore[assignment]
+            _runner_mod.flush_shard_results_batch = _fake_flush_a  # type: ignore[assignment]
+
+            summary_a = run_sharded_dispatcher(max_slots=2, force_all=True, soft_budget_seconds=600)
+            assert summary_a["scraped_ok"] == 2, f"Expected scraped_ok=2, got {summary_a}"
+            assert summary_a["failed"] == 0, f"Expected failed=0, got {summary_a}"
+            assert len(calls_a) == 3, f"Expected 3 scrape calls (2 + 1 recovery), got {len(calls_a)}"
+            assert len(flushed_a) == 1
+            assert flushed_a[0]["failed_slot_ids"] == []
+            assert len(flushed_a[0]["ram_results"]) == 2
+            assert any("[WARM_RECOVERY] Recovered slot id=101" in m for m in runner_logs)
+
+            # 3b. Does NOT run when scraped_ok == 0
+            flushed_b: list[dict[str, Any]] = []
+            calls_b: list[str] = []
+
+            def _fake_scrape_b(**kwargs: Any) -> Optional[SlotScrapeResult]:
+                calls_b.append(str(kwargs.get("url")))
+                return None
+
+            def _fake_flush_b(*, ram_results: Any, batch_started_at: Any, failed_slot_ids: Any = None) -> dict[str, Any]:
+                flushed_b.append(
+                    {"ram_results": list(ram_results), "failed_slot_ids": list(failed_slot_ids or [])}
+                )
+                return {
+                    "snapshots_inserted": 0,
+                    "slots_updated": 0,
+                    "failed_touched": len(failed_slot_ids or []),
+                    "skipped_stale": 0,
+                    "stale_slot_ids": [],
+                }
+
+            _runner_mod.scrape_date_slot_multi_gl = _fake_scrape_b  # type: ignore[assignment]
+            _runner_mod.flush_shard_results_batch = _fake_flush_b  # type: ignore[assignment]
+
+            summary_b = run_sharded_dispatcher(max_slots=2, force_all=True, soft_budget_seconds=600)
+            assert summary_b["scraped_ok"] == 0
+            assert summary_b["failed"] == 2
+            assert len(calls_b) == 2, f"Should not retry when scraped_ok==0, got {len(calls_b)}"
+            assert flushed_b[0]["failed_slot_ids"] == [101, 102]
+
+            # 3c. Does NOT run when remaining budget < 180s
+            flushed_c: list[dict[str, Any]] = []
+            calls_c: list[str] = []
+
+            def _fake_scrape_c(**kwargs: Any) -> Optional[SlotScrapeResult]:
+                url = str(kwargs.get("url"))
+                calls_c.append(url)
+                if "slot101" in url:
+                    return None
+                return _make_offer(14000.0, "MX")
+
+            def _fake_flush_c(*, ram_results: Any, batch_started_at: Any, failed_slot_ids: Any = None) -> dict[str, Any]:
+                flushed_c.append(
+                    {"ram_results": list(ram_results), "failed_slot_ids": list(failed_slot_ids or [])}
+                )
+                return {
+                    "snapshots_inserted": len(ram_results),
+                    "slots_updated": len(ram_results),
+                    "failed_touched": len(failed_slot_ids or []),
+                    "skipped_stale": 0,
+                    "stale_slot_ids": [],
+                }
+
+            _runner_mod.scrape_date_slot_multi_gl = _fake_scrape_c  # type: ignore[assignment]
+            _runner_mod.flush_shard_results_batch = _fake_flush_c  # type: ignore[assignment]
+
+            summary_c = run_sharded_dispatcher(max_slots=2, force_all=True, soft_budget_seconds=120)
+            assert summary_c["scraped_ok"] == 1
+            assert summary_c["failed"] == 1
+            assert len(calls_c) == 2, f"Should not retry when remaining budget < 180s, got {len(calls_c)}"
+            assert flushed_c[0]["failed_slot_ids"] == [101]
+        finally:
+            runner_logger.setLevel(prev_r_level)
+            runner_logger.removeHandler(r_handler)
+            for k, v in orig_runner.items():
+                if k == "sleep":
+                    _runner_mod.time.sleep = v
+                else:
+                    setattr(_runner_mod, k, v)
+
+        return "Phase 5C IPv6 /32 WARP rotation + warm recovery pass OK"
+
+    measure("43. unit_phase5c_ipv6_and_warm_recovery", _phase5c_test)
+
+
 def print_summary_table() -> None:
     print("\n" + "=" * 108)
     print(f"{'ACTION':<38} | {'TIME (ms)':>10} | {'SQL':>5} | {'CONNS':>5} | {'STATUS':<6} | {'DETAIL'}")
@@ -3747,6 +4004,7 @@ def main() -> int:
     bench_40_warp_reconnect_and_error_diagnostics()
     bench_41_fail_fast_block_diagnostics_and_tier3_skip()
     bench_42_phase5b_cookie_warp_empty_shell_and_weight()
+    bench_43_phase5c_ipv6_bucket_and_warm_recovery()
     print_summary_table()
     return 0
 
