@@ -58,6 +58,7 @@ from src.db import (
     assign_destinations_to_shard,
     close_db_connection,
     estimate_destination_shard_weight,
+    fetch_missing_slot_ids_since,
     fetch_shard_due_work_package,
     flush_shard_results_batch,
     init_db,
@@ -81,8 +82,10 @@ DEFAULT_SOFT_BUDGET_SECONDS = 2100
 __all__ = [
     "ProxyCircuitBreaker",
     "assign_destinations_to_shard",
+    "build_rescue_plan",
     "compute_dynamic_shard_plan",
     "write_shard_plan_github_output",
+    "audit_missing_slots",
     "run_sharded_dispatcher",
     "parse_args",
     "main",
@@ -186,6 +189,7 @@ def run_sharded_dispatcher(
     force_all: bool = False,
     destination_id: Optional[int] = None,
     slot_id: Optional[int] = None,
+    slot_ids: Optional[Sequence[int]] = None,
     shard_index: int = 0,
     total_shards: int = 1,
     dry_run: bool = False,
@@ -212,6 +216,7 @@ def run_sharded_dispatcher(
         due_grace_minutes=DUE_GRACE_MINUTES,
         destination_id=destination_id,
         slot_id=slot_id,
+        slot_ids=slot_ids,
     )
     close_db_connection()
 
@@ -298,6 +303,7 @@ def run_sharded_dispatcher(
     ram_results: list[dict[str, Any]] = []
     ram_failed_slot_ids: list[int] = []
     failed_for_recovery: list[dict[str, Any]] = []
+    cb_recovery_candidates: list[dict[str, Any]] = []
 
     def _append_ram_success(
         s_id: int,
@@ -396,6 +402,7 @@ def run_sharded_dispatcher(
     interrupted = False
     deferred_count = 0
     circuit_skipped = 0
+    consecutive_direct_slot_failures = 0
     shutdown_state: dict[str, Optional[str]] = {"signal": None}
 
     def stop_reason() -> Optional[str]:
@@ -587,6 +594,7 @@ def run_sharded_dispatcher(
 
                 if scrape_res is not None and eff_price is not None and eff_price > 0:
                     consecutive_dest_failures = 0
+                    consecutive_direct_slot_failures = 0
                     scraped_ok += 1
                     breaker.record_success(used_channel)
                     tier_key = (get_proxy_tier(used_channel), redact_account_for_log(get_proxy_account(used_channel)))
@@ -655,6 +663,11 @@ def run_sharded_dispatcher(
                             fail_summary,
                         )
 
+                    if current_channel is None:
+                        consecutive_direct_slot_failures += 1
+                    else:
+                        consecutive_direct_slot_failures = 0
+
                     _, _, has_more_escalation = _advance_channel(
                         active_idx,
                         failed_route=_effective_route_key(used_channel),
@@ -675,8 +688,66 @@ def run_sharded_dispatcher(
                                 remaining_dest_slots,
                             )
                             circuit_skipped += remaining_dest_slots
+                            if scraped_ok == 0 and soft_budget_seconds > 0:
+                                for past_slot in dest_slots[: slot_idx + 1]:
+                                    ps_id = int(past_slot["id"])
+                                    if ps_id in ram_failed_slot_ids:
+                                        ps_label = f"{dest_meta['name']} ({past_slot['outbound_date']}..{past_slot.get('return_date') or 'OW'})"
+                                        ps_range = f"{past_slot['outbound_date']} -> {past_slot.get('return_date') or 'OW'}"
+                                        cb_recovery_candidates.append(
+                                            {
+                                                "slot": past_slot,
+                                                "dest_meta": dest_meta,
+                                                "dest_gl_pool": dest_gl_pool,
+                                                "url": resolve_slot_google_flights_url(past_slot, dest_meta),
+                                                "date_range_label": ps_range,
+                                                "s_id": ps_id,
+                                                "d_id": d_id,
+                                                "s_label": ps_label,
+                                                "was_circuit_skipped": False,
+                                            }
+                                        )
+                                for rem_slot in dest_slots[slot_idx + 1 :]:
+                                    rs_id = int(rem_slot["id"])
+                                    rs_label = f"{dest_meta['name']} ({rem_slot['outbound_date']}..{rem_slot.get('return_date') or 'OW'})"
+                                    rs_range = f"{rem_slot['outbound_date']} -> {rem_slot.get('return_date') or 'OW'}"
+                                    cb_recovery_candidates.append(
+                                        {
+                                            "slot": rem_slot,
+                                            "dest_meta": dest_meta,
+                                            "dest_gl_pool": dest_gl_pool,
+                                            "url": resolve_slot_google_flights_url(rem_slot, dest_meta),
+                                            "date_range_label": rs_range,
+                                            "s_id": rs_id,
+                                            "d_id": d_id,
+                                            "s_label": rs_label,
+                                            "was_circuit_skipped": True,
+                                        }
+                                    )
                             failed_for_recovery = [r for r in failed_for_recovery if r["d_id"] != d_id]
+                            if (
+                                session is not None
+                                and current_channel is None
+                                and hasattr(session, "can_recover_warp_from_direct")
+                                and session.can_recover_warp_from_direct()
+                                and session.try_recover_warp_from_direct()
+                            ):
+                                current_channel = session.proxy_url
+                                consecutive_direct_slot_failures = 0
+                                consecutive_dest_failures = 0
                             break
+
+                    if (
+                        consecutive_direct_slot_failures >= 3
+                        and session is not None
+                        and current_channel is None
+                        and hasattr(session, "can_recover_warp_from_direct")
+                        and session.can_recover_warp_from_direct()
+                        and session.try_recover_warp_from_direct()
+                    ):
+                        current_channel = session.proxy_url
+                        consecutive_direct_slot_failures = 0
+                        consecutive_dest_failures = 0
 
                 # Anti-ban jitter between date slots
                 if slot_idx < len(dest_slots) - 1 and stop_reason() is None:
@@ -756,6 +827,92 @@ def run_sharded_dispatcher(
                         if dr.get("slot_id") == rec_s_id and dr.get("status") == "FAILED":
                             detailed_results[idx_dr] = rec_item_summary
                             break
+                    logger.info(
+                        "[WARM_RECOVERY] Recovered slot id=%d (%s, gl=%s, price=%.0f)",
+                        rec_s_id,
+                        rec_range_label,
+                        rec_item_summary["winning_gl"],
+                        float(rec_eff_price),
+                    )
+
+        # Post-circuit-breaker warm recovery for destinations skipped before session warmed
+        remaining_budget = (
+            (soft_budget_seconds - (time.monotonic() - run_start))
+            if soft_budget_seconds > 0
+            else float("inf")
+        )
+        if (
+            cb_recovery_candidates
+            and scraped_ok > 0
+            and not interrupted
+            and soft_budget_seconds > 0
+            and remaining_budget >= 240.0
+            and session is not None
+            and stop_reason() is None
+        ):
+            for rec in cb_recovery_candidates:
+                if stop_reason() is not None:
+                    break
+                rec_s_id = int(rec["s_id"])
+                rec_d_id = int(rec["d_id"])
+                rec_dest_meta = rec["dest_meta"]
+                rec_slot = rec["slot"]
+                rec_label = rec["s_label"]
+                rec_range_label = rec["date_range_label"]
+                rec_res: Optional[SlotScrapeResult] = None
+                rec_channel: Optional[str] = current_channel
+                try:
+                    rec_res = scrape_date_slot_multi_gl(
+                        url=rec["url"],
+                        gl_pool=rec["dest_gl_pool"],
+                        pooled_session=session,
+                        proxy_url=current_channel,
+                        date_range_label=rec_range_label,
+                        should_stop=lambda: stop_reason() is not None,
+                    )
+                    if session is not None and session.proxy_url != current_channel:
+                        current_channel = session.proxy_url
+                        rec_channel = current_channel
+                except (_GracefulShutdown, KeyboardInterrupt):
+                    raise
+                except Exception as rec_exc:
+                    logger.warning(
+                        "[WARM_RECOVERY] Retry failed for slot id=%d (%s): %s",
+                        rec_s_id,
+                        rec_range_label,
+                        sanitize_log_text(rec_exc),
+                    )
+                rec_eff_price = _effective_result_price(rec_res)
+                if rec_res is not None and rec_eff_price is not None and rec_eff_price > 0:
+                    scraped_ok += 1
+                    if rec.get("was_circuit_skipped"):
+                        circuit_skipped = max(0, circuit_skipped - 1)
+                    else:
+                        failed = max(0, failed - 1)
+                        ram_failed_slot_ids = [x for x in ram_failed_slot_ids if x != rec_s_id]
+                    breaker.record_success(rec_channel)
+                    rec_tier_key = (
+                        get_proxy_tier(rec_channel),
+                        redact_account_for_log(get_proxy_account(rec_channel)),
+                    )
+                    tier_telemetry[rec_tier_key] += 1
+                    rec_item_summary = _append_ram_success(
+                        s_id=rec_s_id,
+                        d_id=rec_d_id,
+                        s_label=rec_label,
+                        slot=rec_slot,
+                        dest_meta=rec_dest_meta,
+                        scrape_res=rec_res,
+                        eff_price=rec_eff_price,
+                        tier_key=rec_tier_key,
+                    )
+                    if rec.get("was_circuit_skipped"):
+                        detailed_results.append(rec_item_summary)
+                    else:
+                        for idx_dr, dr in enumerate(detailed_results):
+                            if dr.get("slot_id") == rec_s_id and dr.get("status") == "FAILED":
+                                detailed_results[idx_dr] = rec_item_summary
+                                break
                     logger.info(
                         "[WARM_RECOVERY] Recovered slot id=%d (%s, gl=%s, price=%.0f)",
                         rec_s_id,
@@ -980,6 +1137,44 @@ def write_shard_plan_github_output(plan: dict[str, Any], output_path: str) -> No
         fh.writelines(lines)
 
 
+def build_rescue_plan(
+    missing_slot_ids: Sequence[int],
+    max_slots_per_shard: int = 10,
+    max_rescue_shards: int = 4,
+) -> dict[str, Any]:
+    """
+    Partition `missing_slot_ids` into balanced contiguous rescue shards capped at
+    `max_rescue_shards`, preserving order so slots from the same destination stay together.
+    """
+    clean_ids = [int(sid) for sid in missing_slot_ids]
+    if not clean_ids:
+        return {
+            "missing_count": 0,
+            "rescue_shards": 0,
+            "rescue_matrix": [],
+            "shards": {},
+        }
+
+    cap_per_shard = max(1, int(max_slots_per_shard))
+    cap_shards = max(1, int(max_rescue_shards))
+    n_shards = min(cap_shards, max(1, math.ceil(len(clean_ids) / cap_per_shard)), len(clean_ids))
+
+    base, rem = divmod(len(clean_ids), n_shards)
+    shards: dict[str, list[int]] = {}
+    offset = 0
+    for idx in range(n_shards):
+        size = base + (1 if idx < rem else 0)
+        shards[str(idx)] = clean_ids[offset : offset + size]
+        offset += size
+
+    return {
+        "missing_count": len(clean_ids),
+        "rescue_shards": n_shards,
+        "rescue_matrix": list(range(n_shards)),
+        "shards": shards,
+    }
+
+
 def plan_dynamic_shards(
     max_slots: int = MAX_SLOTS_PER_RUN,
     force_all: bool = False,
@@ -989,8 +1184,10 @@ def plan_dynamic_shards(
     max_shards: int = 12,
     total_shards_override: int = 0,
     github_output: str = "",
+    plan_manifest_out: str = "",
 ) -> dict[str, Any]:
     """Read Phase 1 due work from Neon, close DB immediately, and compute the dynamic shard plan."""
+    plan_started_at = datetime.datetime.now(datetime.timezone.utc)
     init_db()
     work_pkg = fetch_shard_due_work_package(
         shard_index=0,
@@ -1003,8 +1200,15 @@ def plan_dynamic_shards(
     )
     close_db_connection()
 
+    due_slots = work_pkg.get("due_slots") or []
+    sorted_due_slots = sorted(
+        due_slots,
+        key=lambda s: (int(s["destination_id"]), int(s["id"])),
+    )
+    planned_slot_ids = [int(s["id"]) for s in sorted_due_slots]
+
     slots_by_dest: dict[int, list[dict[str, Any]]] = collections.defaultdict(list)
-    for slot in work_pkg.get("due_slots") or []:
+    for slot in due_slots:
         slots_by_dest[int(slot["destination_id"])].append(slot)
 
     destinations_with_slots = [
@@ -1022,6 +1226,20 @@ def plan_dynamic_shards(
     if output_path:
         write_shard_plan_github_output(plan, output_path)
 
+    if plan_manifest_out:
+        manifest_dir = os.path.dirname(os.path.abspath(plan_manifest_out))
+        if manifest_dir:
+            os.makedirs(manifest_dir, exist_ok=True)
+        manifest_payload = {
+            "plan_started_at": plan_started_at.isoformat(),
+            "total_due_slots": plan["total_due_slots"],
+            "planned_slot_ids": planned_slot_ids,
+            "force_all": bool(force_all),
+            "max_slots": int(max_slots),
+        }
+        with open(plan_manifest_out, "w", encoding="utf-8") as fh:
+            json.dump(manifest_payload, fh, separators=(",", ":"))
+
     logger.info(
         "[SHARD_PLAN] total_shards=%d | active_dests=%d | due_slots=%d | total_weight=%.2f",
         plan["total_shards"],
@@ -1031,6 +1249,70 @@ def plan_dynamic_shards(
     )
     print(json.dumps(plan, separators=(",", ":")))
     return plan
+
+
+def audit_missing_slots(
+    plan_manifest_path: str,
+    missing_out: str = "",
+    max_slots_per_rescue_shard: int = 10,
+    max_rescue_shards: int = 4,
+    github_output: str = "",
+) -> dict[str, Any]:
+    """
+    Compare `planned_slot_ids` in `plan_manifest_path` against `price_snapshots`
+    since `plan_started_at`, build a rescue shard plan, and emit outputs/JSON.
+    """
+    with open(plan_manifest_path, "r", encoding="utf-8") as fh:
+        manifest = json.load(fh)
+
+    planned_slot_ids = [int(x) for x in (manifest.get("planned_slot_ids") or [])]
+    plan_started_at = str(manifest.get("plan_started_at") or "")
+
+    init_db()
+    missing_slot_ids = fetch_missing_slot_ids_since(planned_slot_ids, plan_started_at)
+    close_db_connection()
+
+    rescue_plan = build_rescue_plan(
+        missing_slot_ids,
+        max_slots_per_shard=max_slots_per_rescue_shard,
+        max_rescue_shards=max_rescue_shards,
+    )
+    result = {
+        "plan_started_at": plan_started_at,
+        "missing_count": rescue_plan["missing_count"],
+        "missing_slot_ids": missing_slot_ids,
+        "rescue_shards": rescue_plan["rescue_shards"],
+        "rescue_matrix": rescue_plan["rescue_matrix"],
+        "shards": rescue_plan["shards"],
+    }
+
+    output_path = github_output or os.environ.get("GITHUB_OUTPUT", "")
+    if output_path:
+        matrix_json = json.dumps(result["rescue_matrix"], separators=(",", ":"))
+        with open(output_path, "a", encoding="utf-8") as fh:
+            fh.writelines(
+                [
+                    f"missing_count={result['missing_count']}\n",
+                    f"rescue_shards={result['rescue_shards']}\n",
+                    f"rescue_matrix={matrix_json}\n",
+                ]
+            )
+
+    if missing_out:
+        out_dir = os.path.dirname(os.path.abspath(missing_out))
+        if out_dir:
+            os.makedirs(out_dir, exist_ok=True)
+        with open(missing_out, "w", encoding="utf-8") as fh:
+            json.dump(result, fh, separators=(",", ":"))
+
+    logger.info(
+        "[RESCUE_AUDIT] missing_count=%d rescue_shards=%d planned=%d",
+        result["missing_count"],
+        result["rescue_shards"],
+        len(planned_slot_ids),
+    )
+    print(json.dumps(result, separators=(",", ":")))
+    return result
 
 
 def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
@@ -1117,6 +1399,58 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
         default=DEFAULT_SOFT_BUDGET_SECONDS,
         help=f"Soft time budget in seconds before graceful flush (0 disables; default: {DEFAULT_SOFT_BUDGET_SECONDS})",
     )
+    parser.add_argument(
+        "--plan-manifest-out",
+        type=str,
+        default="",
+        help="Optional JSON output path for planned_slot_ids manifest in --plan-shards",
+    )
+    parser.add_argument(
+        "--audit-missing",
+        action="store_true",
+        help="Audit planned slots against price_snapshots since plan_started_at and emit rescue plan",
+    )
+    parser.add_argument(
+        "--plan-manifest",
+        type=str,
+        default="",
+        help="Path to plan manifest JSON produced by --plan-manifest-out",
+    )
+    parser.add_argument(
+        "--missing-out",
+        type=str,
+        default="",
+        help="Optional JSON output path for missing slots and rescue shard map in --audit-missing",
+    )
+    parser.add_argument(
+        "--max-slots-per-rescue-shard",
+        type=int,
+        default=10,
+        help="Target maximum slots per rescue shard (default: 10)",
+    )
+    parser.add_argument(
+        "--max-rescue-shards",
+        type=int,
+        default=4,
+        help="Maximum rescue shard count (default: 4)",
+    )
+    parser.add_argument(
+        "--fail-if-missing",
+        action="store_true",
+        help="Exit with code 1 in --audit-missing when missing_count > 0",
+    )
+    parser.add_argument(
+        "--slot-ids-file",
+        type=str,
+        default="",
+        help="Path to missing slots JSON produced by --missing-out to target specific slots",
+    )
+    parser.add_argument(
+        "--rescue-shard-index",
+        type=int,
+        default=-1,
+        help="0-based rescue shard index inside --slot-ids-file (default: -1 = all missing_slot_ids)",
+    )
     return parser.parse_args(argv)
 
 
@@ -1136,14 +1470,44 @@ def main(argv: Optional[list[str]] = None) -> int:
             max_shards=args.max_shards,
             total_shards_override=args.total_shards_override,
             github_output=args.github_output,
+            plan_manifest_out=args.plan_manifest_out,
         )
         return 0
+    if args.audit_missing:
+        audit_res = audit_missing_slots(
+            plan_manifest_path=args.plan_manifest,
+            missing_out=args.missing_out,
+            max_slots_per_rescue_shard=args.max_slots_per_rescue_shard,
+            max_rescue_shards=args.max_rescue_shards,
+            github_output=args.github_output,
+        )
+        if args.fail_if_missing and audit_res["missing_count"] > 0:
+            return 1
+        return 0
+
+    target_slot_ids: Optional[list[int]] = None
+    if args.slot_ids_file:
+        with open(args.slot_ids_file, "r", encoding="utf-8") as fh:
+            rescue_data = json.load(fh)
+        if args.rescue_shard_index >= 0:
+            raw_ids = (rescue_data.get("shards") or {}).get(str(args.rescue_shard_index)) or []
+        else:
+            raw_ids = rescue_data.get("missing_slot_ids") or []
+        target_slot_ids = [int(x) for x in raw_ids]
+        if not target_slot_ids:
+            logger.info(
+                "[RESCUE_DISPATCH] No slot IDs assigned in %s (rescue_shard_index=%d); exiting cleanly.",
+                args.slot_ids_file,
+                args.rescue_shard_index,
+            )
+            return 0
 
     summary = run_sharded_dispatcher(
         max_slots=args.max_slots,
         force_all=args.force_all,
         destination_id=args.destination_id,
         slot_id=args.slot_id,
+        slot_ids=target_slot_ids,
         shard_index=args.shard_index,
         total_shards=args.total_shards,
         dry_run=args.dry_run,

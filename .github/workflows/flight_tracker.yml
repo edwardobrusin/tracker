@@ -59,13 +59,23 @@ jobs:
           if [ "${{ inputs.force_all }}" = "true" ]; then
             FORCE_FLAG="--force-all"
           fi
-          python -m src.runner --plan-shards --target-weight 110 --max-shards 12 --max-slots "$MAX_SLOTS" --total-shards-override "$OVERRIDE" $FORCE_FLAG
+          python -m src.runner --plan-shards --target-weight 110 --max-shards 12 --max-slots "$MAX_SLOTS" --total-shards-override "$OVERRIDE" --plan-manifest-out plan_manifest.json $FORCE_FLAG
+
+      - name: Upload Plan Manifest
+        if: ${{ steps.plan.outputs.total_shards != '0' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: plan-manifest
+          path: plan_manifest.json
+          retention-days: 1
+          if-no-files-found: error
 
   scan-flight-matrix:
     needs: plan-shards
     if: ${{ needs.plan-shards.outputs.total_shards != '0' }}
     runs-on: ubuntu-latest
     timeout-minutes: 45
+    continue-on-error: true
     strategy:
       fail-fast: false
       matrix:
@@ -153,3 +163,178 @@ jobs:
             FORCE_FLAG="--force-all"
           fi
           xvfb-run --auto-servernum --server-args="-screen 0 1920x1080x24" python -m src.runner --shard-index ${{ matrix.shard }} --total-shards ${{ needs.plan-shards.outputs.total_shards }} --max-slots $MAX_SLOTS --soft-budget-seconds 2100 $FORCE_FLAG
+
+  audit-missing:
+    needs: [plan-shards, scan-flight-matrix]
+    if: ${{ always() && !cancelled() && needs.plan-shards.result == 'success' && needs.plan-shards.outputs.total_shards != '0' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      missing_count: ${{ steps.audit.outputs.missing_count }}
+      rescue_shards: ${{ steps.audit.outputs.rescue_shards }}
+      rescue_matrix: ${{ steps.audit.outputs.rescue_matrix }}
+
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          cache: 'pip'
+
+      - name: Install Python Dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+
+      - name: Download Plan Manifest
+        uses: actions/download-artifact@v4
+        with:
+          name: plan-manifest
+          path: .
+
+      - name: Audit Missing Slots Against Snapshots
+        id: audit
+        env:
+          DATABASE_URL: ${{ secrets.DATABASE_URL }}
+        run: |
+          python -m src.runner --audit-missing --plan-manifest plan_manifest.json --missing-out missing_slots.json --max-slots-per-rescue-shard 10 --max-rescue-shards 4
+
+      - name: Upload Missing Slots Manifest
+        if: ${{ steps.audit.outputs.missing_count != '0' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: missing-slots
+          path: missing_slots.json
+          retention-days: 1
+          if-no-files-found: error
+
+  rescue-missing:
+    needs: [plan-shards, audit-missing]
+    if: ${{ !cancelled() && needs.audit-missing.result == 'success' && needs.audit-missing.outputs.rescue_shards != '0' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    continue-on-error: true
+    strategy:
+      fail-fast: false
+      matrix:
+        rescue_shard: ${{ fromJson(needs.audit-missing.outputs.rescue_matrix) }}
+
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          cache: 'pip'
+
+      - name: Install Python Dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+
+      - name: Cache Patchright Browser Binaries
+        id: cache-patchright-rescue
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/ms-playwright
+          key: ${{ runner.os }}-patchright-${{ hashFiles('requirements.txt') }}
+          restore-keys: |
+            ${{ runner.os }}-patchright-
+
+      - name: Install Patchright Chrome & Xvfb Display Server
+        run: |
+          if ! dpkg -s xvfb libgbm1 libasound2t64 >/dev/null 2>&1; then
+            sudo apt-get update -y
+            sudo apt-get install -y --no-upgrade --no-install-recommends xvfb libgbm1 libasound2t64 || sudo apt-get install -y --no-upgrade --no-install-recommends xvfb libgbm1
+          fi
+          command -v google-chrome >/dev/null 2>&1 || patchright install chrome || patchright install chromium
+
+      - name: Start Cloudflare WARP SOCKS5 Proxy (with Direct Fallback)
+        timeout-minutes: 2
+        continue-on-error: true
+        run: |
+          curl -fsSL https://pkg.cloudflareclient.com/pubkey.gpg | sudo gpg --yes --dearmor --output /usr/share/keyrings/cloudflare-warp-archive-keyring.gpg
+          echo "deb [signed-by=/usr/share/keyrings/cloudflare-warp-archive-keyring.gpg] https://pkg.cloudflareclient.com/ $(lsb_release -cs) main" | sudo tee /etc/apt/sources.list.d/cloudflare-client.list
+          sudo apt-get update -y && sudo apt-get install -y --no-install-recommends cloudflare-warp
+          sudo warp-cli --accept-tos registration new || true
+          sudo warp-cli --accept-tos mode proxy || true
+          sudo warp-cli --accept-tos proxy port 40000 || true
+          sudo warp-cli --accept-tos connect || true
+          WARP_OK=0
+          for attempt in 1 2 3; do
+            for _ in 1 2 3; do
+              ss -tlnp 2>/dev/null | grep -q ':40000' && break
+              sleep 1
+            done
+            if ss -tlnp 2>/dev/null | grep -q ':40000' && curl -fsS --max-time 8 --socks5-hostname 127.0.0.1:40000 https://www.cloudflare.com/cdn-cgi/trace | grep -q "warp=on"; then
+              WARP_OK=1
+              echo "WARP SOCKS5 tunnel verified (warp=on) on attempt ${attempt}."
+              break
+            fi
+            echo "WARP tunnel check attempt ${attempt}/3 failed."
+            if [ "${attempt}" -lt 3 ]; then
+              sudo warp-cli --accept-tos disconnect || true
+              sleep 2
+              sudo warp-cli --accept-tos connect || true
+              sleep 3
+            fi
+          done
+          if [ "${WARP_OK}" -ne 1 ]; then
+            echo "WARP failed to establish a verified tunnel after 3 attempts; disconnecting so runner falls back to direct."
+            sudo warp-cli --accept-tos disconnect || true
+          fi
+
+      - name: Download Missing Slots Manifest
+        uses: actions/download-artifact@v4
+        with:
+          name: missing-slots
+          path: .
+
+      - name: Execute Rescue Shard ${{ matrix.rescue_shard }}/${{ needs.audit-missing.outputs.rescue_shards }}
+        env:
+          DATABASE_URL: ${{ secrets.DATABASE_URL }}
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          SOCKS5_PROXY: socks5://127.0.0.1:40000
+          PROXY_LIST: ${{ secrets.PROXY_LIST }}
+          HEADLESS_MODE: 'false'
+        run: |
+          xvfb-run --auto-servernum --server-args="-screen 0 1920x1080x24" python -m src.runner --slot-ids-file missing_slots.json --rescue-shard-index ${{ matrix.rescue_shard }} --max-slots 500 --force-all --soft-budget-seconds 1200
+
+  verify-complete:
+    needs: [plan-shards, audit-missing, rescue-missing]
+    if: ${{ always() && !cancelled() && needs.plan-shards.result == 'success' && needs.audit-missing.result == 'success' && needs.audit-missing.outputs.missing_count != '0' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          cache: 'pip'
+
+      - name: Install Python Dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+
+      - name: Download Plan Manifest
+        uses: actions/download-artifact@v4
+        with:
+          name: plan-manifest
+          path: .
+
+      - name: Verify 100% Slot Completion
+        env:
+          DATABASE_URL: ${{ secrets.DATABASE_URL }}
+        run: |
+          python -m src.runner --audit-missing --plan-manifest plan_manifest.json --fail-if-missing

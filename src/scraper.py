@@ -815,14 +815,17 @@ class PooledPatchrightSession:
 
     def __init__(self, proxy_url: Optional[str] = None, headless: bool = HEADLESS_MODE) -> None:
         self.proxy_url = proxy_url
+        self._warp_proxy_url: Optional[str] = proxy_url if redact_proxy_for_log(proxy_url) == "warp" else None
         self.headless = headless
         self._pw: Any = None
         self._browser: Any = None
         self._context: Any = None
         self._warp_reconnect_attempts: int = 0
         self._last_warp_reconnect_ts: float = 0.0
-        self._max_warp_reconnects: int = 3
-        self._warp_reconnect_cooldown_s: float = 90.0
+        self._max_warp_reconnects: int = 6
+        self._warp_reconnect_cooldown_s: float = 25.0
+        self._warp_bounce_back_attempts: int = 0
+        self._max_warp_bounce_backs: int = 2
         self._last_diag: dict[str, Any] = {}
         self._last_stability_telemetry: Optional[str] = None
 
@@ -957,6 +960,34 @@ class PooledPatchrightSession:
 
         self._close_browser_and_context()
         self._launch_browser_and_context()
+        return True
+
+    def can_recover_warp_from_direct(self) -> bool:
+        """Return True if session fell back to direct from WARP and has bounce-back budget left."""
+        return (
+            self.proxy_url is None
+            and self._warp_proxy_url is not None
+            and self._warp_bounce_back_attempts < self._max_warp_bounce_backs
+        )
+
+    def try_recover_warp_from_direct(self, timeout_s: float = 20.0) -> bool:
+        """Attempt to restore the WARP tunnel after falling back to direct, ignoring normal cooldown."""
+        if not self.can_recover_warp_from_direct():
+            return False
+
+        self._warp_bounce_back_attempts += 1
+        self._last_warp_reconnect_ts = time.monotonic()
+        if not _refresh_warp_tunnel(timeout_s=timeout_s):
+            return False
+
+        self.proxy_url = self._warp_proxy_url
+        self._close_browser_and_context()
+        self._launch_browser_and_context()
+        logger.warning(
+            "[WARP_BOUNCE_BACK] Restored WARP tunnel after direct failures (attempt=%d/%d)",
+            self._warp_bounce_back_attempts,
+            self._max_warp_bounce_backs,
+        )
         return True
 
     def _switch_to_direct_in_place(self, preserve_cookies: bool = True) -> None:

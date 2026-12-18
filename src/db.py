@@ -1403,11 +1403,13 @@ def fetch_shard_due_work_package(
     due_grace_minutes: int = DUE_GRACE_MINUTES,
     destination_id: Optional[int] = None,
     slot_id: Optional[int] = None,
+    slot_ids: Optional[Sequence[int]] = None,
 ) -> dict[str, Any]:
     """
     Phase 1 single-round-trip read for RAM-buffered sharded execution:
       1. Reads all active destinations with their active (<=330d) slot counts.
-      2. Deterministically assigns this shard's disjoint subset via `assign_destinations_to_shard`.
+      2. Deterministically assigns this shard's disjoint subset via `assign_destinations_to_shard`
+         (unless `slot_id`, `slot_ids`, or `destination_id` is explicitly targeted).
       3. Fetches due `date_slots` for those destinations along with all historical baselines
          (`historical_min_price`, `prev_effective_price`, `last_alerted_price`, `last_atl_alerted_price`).
     """
@@ -1415,6 +1417,24 @@ def fetch_shard_due_work_package(
         raise ValueError(f"total_shards must be >= 1, got {total_shards}")
     if shard_index < 0 or shard_index >= total_shards:
         raise ValueError(f"shard_index ({shard_index}) must be in [0, {total_shards - 1}]")
+
+    clean_slot_ids: Optional[list[int]] = None
+    if slot_ids is not None:
+        seen_sids: set[int] = set()
+        clean_slot_ids = []
+        for raw_sid in slot_ids:
+            sid_int = int(raw_sid)
+            if sid_int not in seen_sids:
+                seen_sids.add(sid_int)
+                clean_slot_ids.append(sid_int)
+        if not clean_slot_ids:
+            return {
+                "shard_index": shard_index,
+                "total_shards": total_shards,
+                "all_active_destinations": [],
+                "assigned_destinations": [],
+                "due_slots": [],
+            }
 
     def _op() -> dict[str, Any]:
         with get_connection() as conn:
@@ -1436,6 +1456,28 @@ def fetch_shard_due_work_package(
                         GROUP BY d.id;
                         """,
                         (slot_id,),
+                    )
+                    all_dest_rows = [dict(r) for r in cur.fetchall()]
+                elif clean_slot_ids is not None:
+                    cur.execute(
+                        """
+                        SELECT
+                            d.*,
+                            COUNT(ds.id) FILTER (
+                                WHERE ds.is_active = TRUE
+                                  AND ds.outbound_date::date >= CURRENT_DATE
+                                  AND ds.outbound_date::date <= (CURRENT_DATE + INTERVAL '330 days')
+                                  AND (ds.return_date IS NULL OR ds.return_date::date <= (CURRENT_DATE + INTERVAL '330 days'))
+                            ) AS active_slot_count
+                        FROM destinations d
+                        JOIN date_slots ds ON ds.destination_id = d.id
+                        WHERE ds.id = ANY(%s)
+                          AND ds.is_active = TRUE
+                          AND d.is_active = TRUE
+                        GROUP BY d.id
+                        ORDER BY d.id ASC;
+                        """,
+                        (clean_slot_ids,),
                     )
                     all_dest_rows = [dict(r) for r in cur.fetchall()]
                 elif destination_id is not None:
@@ -1485,7 +1527,7 @@ def fetch_shard_due_work_package(
                     d_item["gl"] = str(d_item.get("gl") or pool_list[0]).strip().upper()
                     d_item["active_slot_count"] = int(d_item.get("active_slot_count") or 0)
 
-                if slot_id is not None or destination_id is not None:
+                if slot_id is not None or clean_slot_ids is not None or destination_id is not None:
                     assigned_dests = all_dest_rows
                 else:
                     assigned_dests = assign_destinations_to_shard(
@@ -1511,6 +1553,9 @@ def fetch_shard_due_work_package(
                     conditions.append("ds.id = %s")
                     params.append(slot_id)
                 else:
+                    if clean_slot_ids is not None:
+                        conditions.append("ds.id = ANY(%s)")
+                        params.append(clean_slot_ids)
                     conditions.append("ds.is_active = TRUE")
                     if destination_id is None:
                         conditions.append("d.is_active = TRUE")
@@ -1598,6 +1643,61 @@ def fetch_shard_due_work_package(
         }
 
     return cast(dict[str, Any], _execute_with_neon_retry("fetch_shard_due_work_package", _op))
+
+
+def fetch_missing_slot_ids_since(
+    planned_slot_ids: Sequence[int],
+    since_ts: datetime.datetime | str,
+) -> list[int]:
+    """
+    Return active `date_slots.id` from `planned_slot_ids` (ordered by `destination_id, id`)
+    that have no `price_snapshots` recorded at or after `since_ts`.
+    """
+    clean_ids: list[int] = []
+    seen_ids: set[int] = set()
+    for raw_id in planned_slot_ids:
+        sid = int(raw_id)
+        if sid not in seen_ids:
+            seen_ids.add(sid)
+            clean_ids.append(sid)
+
+    if not clean_ids:
+        return []
+
+    if isinstance(since_ts, str):
+        parsed_ts = datetime.datetime.fromisoformat(since_ts.strip().replace("Z", "+00:00"))
+    else:
+        parsed_ts = since_ts
+    if parsed_ts.tzinfo is None:
+        utc_ts = parsed_ts.replace(tzinfo=datetime.timezone.utc)
+    else:
+        utc_ts = parsed_ts.astimezone(datetime.timezone.utc)
+
+    def _op() -> list[int]:
+        with get_connection() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    SELECT ds.id
+                    FROM date_slots ds
+                    JOIN destinations d ON d.id = ds.destination_id
+                    WHERE ds.id = ANY(%s)
+                      AND ds.is_active = TRUE
+                      AND d.is_active = TRUE
+                      AND NOT EXISTS (
+                          SELECT 1
+                          FROM price_snapshots ps
+                          WHERE ps.date_slot_id = ds.id
+                            AND ps.scraped_at >= %s
+                      )
+                    ORDER BY ds.destination_id ASC, ds.id ASC;
+                    """,
+                    (clean_ids, utc_ts),
+                )
+                rows = cur.fetchall() or []
+        return [int(row["id"] if isinstance(row, Mapping) else row[0]) for row in rows]
+
+    return cast(list[int], _execute_with_neon_retry("fetch_missing_slot_ids_since", _op))
 
 
 # ==============================================================================
