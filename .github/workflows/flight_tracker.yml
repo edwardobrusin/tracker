@@ -154,7 +154,6 @@ jobs:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
           SOCKS5_PROXY: socks5://127.0.0.1:40000
-          PROXY_LIST: ${{ secrets.PROXY_LIST }}
           HEADLESS_MODE: 'false'
         run: |
           MAX_SLOTS="${{ inputs.max_slots || '500' }}"
@@ -301,7 +300,6 @@ jobs:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
           SOCKS5_PROXY: socks5://127.0.0.1:40000
-          PROXY_LIST: ${{ secrets.PROXY_LIST }}
           HEADLESS_MODE: 'false'
         run: |
           xvfb-run --auto-servernum --server-args="-screen 0 1920x1080x24" python -m src.runner --slot-ids-file missing_slots.json --rescue-shard-index ${{ matrix.rescue_shard }} --max-slots 500 --force-all --soft-budget-seconds 1200
