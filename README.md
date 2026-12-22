@@ -66,7 +66,9 @@
 │   ├── alerts.py                       # Evaluador TARGET_BREACH / ALL_TIME_LOW y formateador HTML consolidado Telegram
 │   └── runner.py                       # CLI y orquestador de 3 fases en RAM con ProxyCircuitBreaker y señales
 ├── tests/
-│   └── test_dashboard_performance.py   # Suite de 31 pruebas funcionales, regresión y benchmarks DB/UI/Scraper
+│   ├── test_dashboard_performance.py   # Suite de benchmarks/integración (bench_1–bench_43) DB/UI/Scraper
+│   └── test_resilience.py              # Suite unitaria de resiliencia (10 tests: WARP, CB, auditoría y rescate)
+├── pytest.ini                          # Configuración de pytest (testpaths=tests, norecursedirs=skills tmp scratch .git)
 ├── tmp/                                # Artefactos temporales locales (ignorado por Git; ej. benchmark_ab.csv)
 ├── scratch/                            # Notas/archivos temporales locales (ignorado por Git)
 ├── app.py                              # Aplicación web Streamlit (Executive Control Center)
@@ -158,15 +160,18 @@ Serie temporal histórica de cada escaneo exitoso.
   - Datos de pestaña Más baratos: `cheapest_tab_price NOT NULL`, `cheapest_airline`, `cheapest_stops`, `cheapest_duration`, `cheapest_dep_arr`, `origin_airport`, `destination_airport`.
   - Datos de pestaña Mejores: `best_tab_price`, `best_airline`, `best_stops`, `best_duration`, `best_origin_airport`, `best_destination_airport`.
   - Metadatos: `is_self_transfer`, `winning_gl VARCHAR(8) DEFAULT 'MX'`, `extraction_source VARCHAR(30)`, `raw_top_offers JSONB` (top 3 ofertas en dict).
-- **Idempotencia en Fase 3:** `flush_shard_results_batch()` inserta usando `WHERE NOT EXISTS (... date_slot_id AND scraped_at)` para evitar duplicados ante reintentos de conexión a Neon (`_execute_with_neon_retry`, hasta 4 intentos con backoff `2s, 4s, 8s`).
+- **Idempotencia en Fase 3:** `flush_shard_results_batch()` inserta usando `ON CONFLICT (date_slot_id, scraped_at) DO NOTHING` (respaldado por deduplicación defensiva en migración) para evitar duplicados ante reintentos de conexión a Neon (`_execute_with_neon_retry`, hasta 4 intentos con backoff `2s, 4s, 8s`).
+- **Índices:** `idx_price_snapshots_slot_scraped_unique (date_slot_id, scraped_at)` y `idx_price_snapshots_scraped_source (scraped_at DESC) INCLUDE (extraction_source)`.
 
 ### 4. `alert_logs`
 Bitácora de alertas despachadas a Telegram.
 - **Columnas principales:** `id`, `destination_id` (`ON DELETE CASCADE`), `date_slot_id` (`ON DELETE SET NULL`), `sent_at`, `trigger_type` (`'TARGET_BREACH'`, `'ALL_TIME_LOW'`, `'TARGET_BREACH+ALL_TIME_LOW'`), `cheapest_price`, `best_price`, `message_preview`.
+- **Índices:** `idx_alert_logs_slot_sent (date_slot_id, sent_at DESC)` y `idx_alert_logs_sent_at (sent_at DESC)`.
 
 ### Optimizaciones de Acceso a Datos
 - `_ReusableConnectionContext`: mantiene una conexión `psycopg` thread-local reutilizable (`_IDLE_RECONNECT_SECONDS = 45.0` con keepalive `SELECT 1;`).
 - `_READ_CACHE`: caché en memoria de `30.0s` para `list_destinations`, `list_date_slots`, `get_snapshots_for_destination`, `get_recent_alert_logs` y `get_dashboard_summary`. Se invalida automáticamente (`clear_db_cache()`) en toda escritura.
+- `get_snapshots_for_destination()` omite `raw_top_offers` por defecto (`include_raw_offers=False`) para reducir payload de lectura en el dashboard.
 
 ---
 
@@ -224,6 +229,10 @@ Bitácora de alertas despachadas a Telegram.
 - **Cadena de Fallback (`scrape_date_slot`) y Multi-GL (`scrape_date_slot_multi_gl`):**
   - Si falla el proxy en el navegador, cambia in-place a conexión directa (`_switch_to_direct_in_place`); si el navegador falla, cae a **Layer 3A** (`scrape_via_curl_cffi_ssr`) y luego a **Layer 3B** (`scrape_via_fast_flights_fallback`: `primp` `chrome_145` -> `fast-flights`).
   - `scrape_date_slot_multi_gl()` recorre todo el `gl_pool`, espera `1.0..1.8s` entre mercados, descarta outliers anómalos `< 0.30 * mediana_otros` (protección anti-fuga de divisa cross-market) y elige el ganador por menor `(effective_price, pool_index)`.
+- **Resiliencia y Rotación WARP:**
+  - Rotación efectiva de IP por prefijo IPv6 `/32` (y `/24` en IPv4) vía `_warp_ip_bucket()`.
+  - Retención endurecida (`_max_warp_reconnects = 6`, `_warp_reconnect_cooldown_s = 25.0`) y fallback automático `sudo -n warp-cli` con registro de `returncode`/`stderr` (`[WARP_CLI]`).
+  - Rebote reversible `direct -> WARP` vía `try_recover_warp_from_direct()` (`_max_warp_bounce_backs = 2` por shard), reseteando `_warp_reconnect_attempts` al recuperar y restaurando `proxy_url = None` con limpieza de procesos si falla el relanzamiento.
 
 ### `src/alerts.py`
 - **Elegibilidad:** Ignora slots `FUTURE_RELEASE` (>330d) y slots con `is_self_transfer=True` si `filter_config["hide_self_transfer"]` está activo.
@@ -237,6 +246,7 @@ Bitácora de alertas despachadas a Telegram.
 
 ### `src/runner.py`
 - **`ProxyCircuitBreaker`:** Deshabilita toda una cuenta de proxy (`exhausted_accounts`) si ocurre error HTTP `402`/`407`/cuota/auth o `3` fallos consecutivos de túnel/timeout.
+- **Rebote `direct -> WARP` y `[WARM_RECOVERY]`:** Ante `3` fallos consecutivos en `direct` o `[CIRCUIT_BREAKER]` sobre `direct` (p. ej. runners AWS bloqueados), intenta `try_recover_warp_from_direct()` (hasta `2` rebotes por shard). Al cierre del shard ejecuta un pase final `[WARM_RECOVERY]` sobre sesión caliente, incluyendo la recuperación de destinos cortados por `[CIRCUIT_BREAKER]` cuando la sesión calienta posteriormente y queda presupuesto disponible.
 - **Manejo de señales:** Registra `SIGTERM` y `SIGINT` en el hilo principal (`_GracefulShutdown`) para garantizar que el bloque `finally` ejecute la Fase 3 y no se pierdan resultados ya scrapeados en RAM.
 - **Flags CLI (`python -m src.runner`):**
   - `--max-slots N` (default `500`)
@@ -247,6 +257,15 @@ Bitácora de alertas despachadas a Telegram.
   - `--total-shards M` (default `1`)
   - `--dry-run` (scrapea sin escribir en Neon ni enviar Telegram)
   - `--init-db-only` (inicializa/migra esquema y sale)
+  - `--plan-manifest-out PATH` (escribe `plan_manifest.json` con `plan_started_at` y `planned_slot_ids`)
+  - `--audit-missing` (audita qué `planned_slot_ids` activos carecen de snapshot desde `plan_started_at`)
+  - `--plan-manifest PATH` (ruta al manifiesto de entrada para `--audit-missing`)
+  - `--missing-out PATH` (escribe `missing_slots.json` con la partición de rescate)
+  - `--max-slots-per-rescue-shard N` (máximo de slots por shard de rescate; en CI `10`)
+  - `--max-rescue-shards N` (tope de shards paralelos de rescate; en CI `4`)
+  - `--fail-if-missing` (sale con código `1` si quedan slots sin snapshot en el gate final)
+  - `--slot-ids-file PATH` (archivo `missing_slots.json` con los slots a rescatar)
+  - `--rescue-shard-index K` (índice del shard de rescate a ejecutar, base 0)
 
 ### `app.py`
 - **Acceso:** Protegido por `APP_PASSWORD` vía `hmac.compare_digest`.
@@ -263,25 +282,44 @@ Bitácora de alertas despachadas a Telegram.
 ### `scripts/` y `tests/`
 - `scripts/benchmark_http_vs_browser.py`: Compara modo Browser vs HTTP `curl_cffi` `ds:1` en modo 100% solo lectura y sin consumir Webshare (`PROXY_LIST=""`), midiendo bytes transferidos vía CDP `Network.loadingFinished` y guardando resultados en `tmp/benchmark_ab.csv`.
 - `scripts/simulate_alert_triggers.py`: Audita cotas MIN/MAX/Meta por destino en Neon y ejecuta simulaciones de `TARGET_BREACH`, `ALL_TIME_LOW` y supresión `-0.5%` restaurando exactamente `date_slots`, `destinations`, `price_snapshots` y `alert_logs` en `finally`.
-- `tests/test_dashboard_performance.py`: Contiene 32 benchmarks/pruebas (`bench_1` a `bench_32`) que validan pooling DB, caché 30s, CRUD completo, `AppTest` de Streamlit, `ProxyCircuitBreaker`, triggers y HTML de alertas, redacción de proxies, consolidación de ofertas, espera directa de `CHEAPEST_TFU`, sharding en 6 shards y bin-packing ponderado, competencia Multi-GL, flujo de 3 fases `[NEON_SLEEP]`, retry Neon, escudo anti-divisa extranjera y parser bulk de fechas (`parse_bulk_date_lines`).
+- `tests/test_dashboard_performance.py`: Suite de benchmarks/integración (`bench_1`–`bench_43`, incluyendo `bench_29` idempotente) que valida pooling DB, caché 30s, CRUD completo, `AppTest` de Streamlit, `ProxyCircuitBreaker`, triggers y HTML de alertas, redacción de proxies, consolidación de ofertas, espera directa de `CHEAPEST_TFU`, sharding dinámico y bin-packing ponderado, competencia Multi-GL, flujo de 3 fases `[NEON_SLEEP]`, retry Neon, escudo anti-divisa extranjera, parser bulk de fechas (`parse_bulk_date_lines`), diagnóstico WARP, bucket IPv6 y recuperación en caliente.
+- `tests/test_resilience.py`: Suite unitaria de 10 tests (sin red ni BD) que cubre retención/cooldown de WARP, rebote reversible `direct -> WARP`, fallback `sudo -n warp-cli`, `[WARM_RECOVERY]` de `[CIRCUIT_BREAKER]`, margen de *clock skew* en `fetch_missing_slot_ids_since`, partición de rescate, propagación de `batch_started_at_override` y contrato del workflow de 5 jobs.
 
 ---
 
 ## 6. Automatización en GitHub Actions (`.github/workflows/flight_tracker.yml`)
 
-- **Disparador:** `workflow_dispatch` (pensado para ser invocado por un scheduler externo como `cron-job.org` cada hora), con inputs `max_slots` (`'500'`) y `force_all` (`false`).
+- **Disparador:** `workflow_dispatch` (pensado para ser invocado por un scheduler externo como `cron-job.org` cada hora), con inputs `max_slots` (`'500'`), `force_all` (`false`) y `total_shards_override` (`'0'` = automático por peso).
 - **Concurrencia:** `group: flight-tracker-scanner`, `cancel-in-progress: false`.
-- **Estrategia:** `matrix.shard: [0, 1, 2, 3, 4, 5]` (`fail-fast: false`, `timeout-minutes: 55`, runner `ubuntu-latest`, Python `3.12`).
-- **Entorno de ejecución por shard:**
+- **Arquitectura actual de 5 jobs:**
+
+```text
+plan-shards ──► scan-flight-matrix (matrix dinámica, continue-on-error: true)
+                        │
+                        ▼
+                  audit-missing (compara contra price_snapshots desde plan_started_at - 60s)
+                  ├── missing_count == 0 ──► omite rescate y cierra en verde
+                  └── missing_count > 0  ──► rescue-missing (máx. 4 shards × ~10 slots, continue-on-error: true)
+                                                    │
+                                                    ▼
+                                              verify-complete (--fail-if-missing, gate final)
+```
+
+  1. **`plan-shards`:** Calcula el plan dinámico por peso (`--target-weight 110 --max-shards 12`) y genera/sube el artefacto `plan_manifest.json` (`plan_started_at` + `planned_slot_ids`).
+  2. **`scan-flight-matrix`:** Ejecuta los shards en paralelo (`timeout-minutes: 45`, `continue-on-error: true`, presupuesto suave `2100s`) con `xvfb-run` y Cloudflare WARP (`socks5://127.0.0.1:40000`, fallback automático a conexión directa).
+  3. **`audit-missing`:** Audita contra `price_snapshots` qué `planned_slot_ids` activos no tienen snapshot desde `plan_started_at` (con margen defensivo `-60s` por *clock skew*); si `missing_count == 0`, omite los dos jobs siguientes y cierra en verde.
+  4. **`rescue-missing` (condicional, `continue-on-error: true`):** Particiona faltantes en bloques de hasta `10` slots (máx. `4` shards paralelos, `--force-all`, presupuesto `1200s`) y sella `date_slots.last_checked_at` con el `plan_started_at` original (`batch_started_at_override`) para evitar inanición en la corrida de la hora siguiente (`H+1`), manteniendo el `scraped_at` real en `price_snapshots`.
+  5. **`verify-complete` (condicional, gate final):** Re-audita con `--fail-if-missing`; cierra en verde si se logró 100% de cobertura o falla en rojo solo si queda algún slot sin precio.
+
+- **Entorno de ejecución por shard (`scan-flight-matrix` y `rescue-missing`):**
   - Cachea binarios de navegador en `~/.cache/ms-playwright`.
   - Instala `xvfb`, `libgbm1`, `libasound2t64` solo si faltan (`--no-upgrade --no-install-recommends`) y omite reinstalar Chrome si `google-chrome` ya existe en el runner (fallback a `patchright install chrome || patchright install chromium`).
-  - Instala e inicia `cloudflare-warp` con `--no-install-recommends` y `timeout-minutes: 4` en modo proxy local en el puerto `40000` (`continue-on-error: true`, con fallback automático a conexión directa si WARP falla o expira).
-  - Ejecuta `xvfb-run --auto-servernum --server-args="-screen 0 1920x1080x24" python -m src.runner --shard-index ${{ matrix.shard }} --total-shards 6 --max-slots $MAX_SLOTS $FORCE_FLAG` con `HEADLESS_MODE='false'` y `SOCKS5_PROXY='socks5://127.0.0.1:40000'`.
+  - Instala e inicia `cloudflare-warp` con `--no-install-recommends` y `timeout-minutes: 2` en modo proxy local en el puerto `40000` (`continue-on-error: true`, con fallback automático a conexión directa si WARP falla o expira).
+  - Ejecuta `xvfb-run --auto-servernum --server-args="-screen 0 1920x1080x24" python -m src.runner ...` con `HEADLESS_MODE='false'` y `SOCKS5_PROXY='socks5://127.0.0.1:40000'`.
 - **Secrets requeridos en GitHub (`Settings → Secrets and variables → Actions`):**
   - `DATABASE_URL`
   - `TELEGRAM_BOT_TOKEN`
   - `TELEGRAM_CHAT_ID`
-  - `PROXY_LIST` *(opcional)*
 
 ---
 
@@ -336,11 +374,15 @@ python -m src.runner --shard-index 0 --total-shards 6 --max-slots 500
 # 6. Lanzar el Control Center de Streamlit
 streamlit run app.py
 
-# 7. Ejecutar la suite completa de pruebas y benchmarks (31 checks)
+# 7. Ejecutar tests unitarios aislados (pytest.ini excluye skills/, tmp/, scratch/)
+# Cubre tests/test_resilience.py (10 tests)
+python -m pytest -q
+
+# 8. Ejecutar la suite completa de benchmarks/integración (bench_1–bench_43, inc. bench_29 idempotente)
 # Nota: bench_1..bench_11 requieren DATABASE_URL configurado (Neon accesible)
 python tests/test_dashboard_performance.py
 
-# 8. Scripts de diagnóstico (opcional)
+# 9. Scripts de diagnóstico (opcional)
 python scripts/benchmark_http_vs_browser.py
 python scripts/simulate_alert_triggers.py
 ```
