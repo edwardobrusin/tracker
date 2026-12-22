@@ -196,6 +196,7 @@ def run_sharded_dispatcher(
     progress_callback: Optional[Callable[[int, int, str, Optional[dict[str, Any]]], None]] = None,
     soft_budget_seconds: int = DEFAULT_SOFT_BUDGET_SECONDS,
     max_consecutive_dest_failures: int = MAX_CONSECUTIVE_DEST_FAILURES,
+    batch_started_at_override: Optional[datetime.datetime] = None,
 ) -> dict[str, Any]:
     """
     Execute a 3-phase RAM-buffered Multi-GL scraping batch across due `date_slots`
@@ -206,7 +207,13 @@ def run_sharded_dispatcher(
     # ==========================================================================
     # PHASE 1: SINGLE READ & IMMEDIATE DISCONNECT (~1s)
     # ==========================================================================
-    batch_started_at = datetime.datetime.now(datetime.timezone.utc)
+    if batch_started_at_override is not None:
+        if batch_started_at_override.tzinfo is None:
+            batch_started_at = batch_started_at_override.replace(tzinfo=datetime.timezone.utc)
+        else:
+            batch_started_at = batch_started_at_override.astimezone(datetime.timezone.utc)
+    else:
+        batch_started_at = datetime.datetime.now(datetime.timezone.utc)
     init_db()
     work_pkg = fetch_shard_due_work_package(
         shard_index=shard_index,
@@ -1486,9 +1493,25 @@ def main(argv: Optional[list[str]] = None) -> int:
         return 0
 
     target_slot_ids: Optional[list[int]] = None
+    batch_started_at_override: Optional[datetime.datetime] = None
     if args.slot_ids_file:
         with open(args.slot_ids_file, "r", encoding="utf-8") as fh:
             rescue_data = json.load(fh)
+        raw_plan_ts = rescue_data.get("plan_started_at")
+        if isinstance(raw_plan_ts, str) and raw_plan_ts.strip():
+            try:
+                parsed_plan_ts = datetime.datetime.fromisoformat(raw_plan_ts.strip().replace("Z", "+00:00"))
+                if parsed_plan_ts.tzinfo is None:
+                    batch_started_at_override = parsed_plan_ts.replace(tzinfo=datetime.timezone.utc)
+                else:
+                    batch_started_at_override = parsed_plan_ts.astimezone(datetime.timezone.utc)
+            except (ValueError, TypeError) as ts_exc:
+                logger.warning(
+                    "[RESCUE_DISPATCH] Invalid plan_started_at '%s' in %s (%s); falling back to current UTC time.",
+                    raw_plan_ts,
+                    args.slot_ids_file,
+                    ts_exc,
+                )
         if args.rescue_shard_index >= 0:
             raw_ids = (rescue_data.get("shards") or {}).get(str(args.rescue_shard_index)) or []
         else:
@@ -1512,6 +1535,7 @@ def main(argv: Optional[list[str]] = None) -> int:
         total_shards=args.total_shards,
         dry_run=args.dry_run,
         soft_budget_seconds=args.soft_budget_seconds,
+        batch_started_at_override=batch_started_at_override,
     )
     if summary["total_due"] > 0 and summary["scraped_ok"] == 0 and not summary.get("interrupted"):
         logger.error("All %d attempted date slots failed to return prices.", summary["total_due"])

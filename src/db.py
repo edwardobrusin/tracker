@@ -163,6 +163,18 @@ CREATE INDEX IF NOT EXISTS idx_price_snapshots_dest_time
 CREATE INDEX IF NOT EXISTS idx_alert_logs_dest_sent
     ON alert_logs(destination_id, sent_at DESC);
 
+CREATE UNIQUE INDEX IF NOT EXISTS idx_price_snapshots_slot_scraped_unique
+    ON price_snapshots(date_slot_id, scraped_at);
+
+CREATE INDEX IF NOT EXISTS idx_price_snapshots_scraped_source
+    ON price_snapshots(scraped_at DESC) INCLUDE (extraction_source);
+
+CREATE INDEX IF NOT EXISTS idx_alert_logs_slot_sent
+    ON alert_logs(date_slot_id, sent_at DESC);
+
+CREATE INDEX IF NOT EXISTS idx_alert_logs_sent_at
+    ON alert_logs(sent_at DESC);
+
 CREATE UNIQUE INDEX IF NOT EXISTS idx_destinations_unique_name
     ON destinations (LOWER(TRIM(name)));
 """
@@ -223,6 +235,24 @@ SET last_winning_gl = COALESCE(NULLIF(ds.last_winning_gl, ''), d.gl, 'MX')
 FROM destinations d
 WHERE ds.destination_id = d.id
   AND (ds.last_winning_gl IS NULL OR ds.last_winning_gl = '');
+
+DELETE FROM price_snapshots a
+USING price_snapshots b
+WHERE a.id > b.id
+  AND a.date_slot_id = b.date_slot_id
+  AND a.scraped_at = b.scraped_at;
+
+CREATE UNIQUE INDEX IF NOT EXISTS idx_price_snapshots_slot_scraped_unique
+    ON price_snapshots(date_slot_id, scraped_at);
+
+CREATE INDEX IF NOT EXISTS idx_price_snapshots_scraped_source
+    ON price_snapshots(scraped_at DESC) INCLUDE (extraction_source);
+
+CREATE INDEX IF NOT EXISTS idx_alert_logs_slot_sent
+    ON alert_logs(date_slot_id, sent_at DESC);
+
+CREATE INDEX IF NOT EXISTS idx_alert_logs_sent_at
+    ON alert_logs(sent_at DESC);
 """
 
 
@@ -1672,6 +1702,7 @@ def fetch_missing_slot_ids_since(
         utc_ts = parsed_ts.replace(tzinfo=datetime.timezone.utc)
     else:
         utc_ts = parsed_ts.astimezone(datetime.timezone.utc)
+    query_ts = utc_ts - datetime.timedelta(seconds=60)
 
     def _op() -> list[int]:
         with get_connection() as conn:
@@ -1692,7 +1723,7 @@ def fetch_missing_slot_ids_since(
                       )
                     ORDER BY ds.destination_id ASC, ds.id ASC;
                     """,
-                    (clean_ids, utc_ts),
+                    (clean_ids, query_ts),
                 )
                 rows = cur.fetchall() or []
         return [int(row["id"] if isinstance(row, Mapping) else row[0]) for row in rows]
@@ -2042,8 +2073,7 @@ def flush_shard_results_batch(
                     active_failed_ids = [sid for sid in clean_failed_ids if sid in valid_slot_ids]
 
                 if active_snap_params:
-                    cur.executemany(
-                        """
+                    insert_base_sql = """
                         INSERT INTO price_snapshots (
                             date_slot_id, destination_id, scraped_at,
                             cheapest_tab_price, best_tab_price,
@@ -2061,11 +2091,26 @@ def flush_shard_results_batch(
                             %s, %s, %s,
                             %s, %s,
                             %s, %s, %s, %s
-                        );
-                        """,
-                        active_snap_params,
-                    )
-                    inserted_count = len(active_snap_params)
+                        )
+                        ON CONFLICT (date_slot_id, scraped_at) DO NOTHING
+                    """
+                    if hasattr(cur, "nextset"):
+                        cur.executemany(
+                            cast(LiteralString, insert_base_sql + " RETURNING id;"),
+                            active_snap_params,
+                            returning=True,
+                        )
+                        inserted_count = 0
+                        while True:
+                            inserted_count += len(cur.fetchall() or [])
+                            if not cur.nextset():
+                                break
+                    else:
+                        cur.executemany(
+                            cast(LiteralString, insert_base_sql + ";"),
+                            active_snap_params,
+                        )
+                        inserted_count = len(active_snap_params)
                 if active_slot_params:
                     cur.executemany(
                         """
@@ -2127,20 +2172,45 @@ def touch_slot_checked(date_slot_id: int) -> None:
     clear_db_cache()
 
 
-def get_snapshots_for_destination(destination_id: int, days: int = 30) -> list[dict[str, Any]]:
+def get_snapshots_for_destination(
+    destination_id: int,
+    days: int = 30,
+    include_raw_offers: bool = False,
+) -> list[dict[str, Any]]:
     """
     Fetch historical price snapshots for all date slots belonging to a destination
     for the Plotly multi-date evolution chart and dual-line Cheapest vs. Best chart.
-    Cached for 30s per `(destination_id, days)`.
+    Omits `raw_top_offers` JSONB by default to reduce Neon egress and cache deepcopy cost.
+    Cached for 30s per `(destination_id, days, include_raw_offers)`.
     """
-    cache_key = ("get_snapshots", int(destination_id), int(days))
+    cache_key = ("get_snapshots", int(destination_id), int(days), bool(include_raw_offers))
     hit, cached = _cache_get(cache_key)
     if hit:
         return cached
 
-    query = """
+    raw_col = ",\n            ps.raw_top_offers" if include_raw_offers else ""
+    query = f"""
         SELECT
-            ps.*,
+            ps.id,
+            ps.date_slot_id,
+            ps.destination_id,
+            ps.scraped_at,
+            ps.cheapest_tab_price,
+            ps.best_tab_price,
+            ps.cheapest_airline,
+            ps.cheapest_stops,
+            ps.cheapest_duration,
+            ps.cheapest_dep_arr,
+            ps.origin_airport,
+            ps.destination_airport,
+            ps.best_airline,
+            ps.best_stops,
+            ps.best_duration,
+            ps.best_origin_airport,
+            ps.best_destination_airport,
+            ps.is_self_transfer,
+            ps.winning_gl,
+            ps.extraction_source{raw_col},
             ds.label AS slot_label,
             ds.outbound_date,
             ds.return_date
@@ -2152,7 +2222,7 @@ def get_snapshots_for_destination(destination_id: int, days: int = 30) -> list[d
     """
     with get_connection() as conn:
         with conn.cursor() as cur:
-            cur.execute(query, (destination_id, int(days)))
+            cur.execute(cast(LiteralString, query), (destination_id, int(days)))
             rows = cur.fetchall()
 
     results: list[dict[str, Any]] = []

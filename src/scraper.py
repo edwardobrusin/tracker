@@ -732,25 +732,53 @@ def _refresh_warp_tunnel(timeout_s: float = 15.0) -> bool:
 
     deadline = time.monotonic() + max(5.0, float(timeout_s))
 
+    def _run_warp_cli(action: str, cmd_timeout: float) -> bool:
+        proc = subprocess.run(
+            ["warp-cli", "--accept-tos", action],
+            capture_output=True,
+            text=True,
+            timeout=cmd_timeout,
+            check=False,
+        )
+        if proc.returncode == 0:
+            return True
+
+        err_text = ((proc.stderr or "") or (proc.stdout or "")).strip()[:160]
+        if shutil.which("sudo") is not None:
+            proc_sudo = subprocess.run(
+                ["sudo", "-n", "warp-cli", "--accept-tos", action],
+                capture_output=True,
+                text=True,
+                timeout=cmd_timeout,
+                check=False,
+            )
+            if proc_sudo.returncode == 0:
+                return True
+            sudo_err = ((proc_sudo.stderr or "") or (proc_sudo.stdout or "")).strip()[:160]
+            logger.warning(
+                "[WARP_CLI] '%s' failed (rc=%s stderr=%s) and sudo -n fallback failed (rc=%s stderr=%s)",
+                action,
+                proc.returncode,
+                sanitize_log_text(err_text),
+                proc_sudo.returncode,
+                sanitize_log_text(sudo_err),
+            )
+        else:
+            logger.warning(
+                "[WARP_CLI] '%s' failed (rc=%s stderr=%s)",
+                action,
+                proc.returncode,
+                sanitize_log_text(err_text),
+            )
+        return False
+
     def _cycle_warp_cli() -> bool:
         try:
-            subprocess.run(
-                ["warp-cli", "--accept-tos", "disconnect"],
-                capture_output=True,
-                text=True,
-                timeout=5.0,
-                check=False,
-            )
+            _run_warp_cli("disconnect", 5.0)
             time.sleep(3.0)
-            subprocess.run(
-                ["warp-cli", "--accept-tos", "connect"],
-                capture_output=True,
-                text=True,
-                timeout=8.0,
-                check=False,
-            )
-            return True
-        except Exception:
+            return _run_warp_cli("connect", 8.0)
+        except Exception as exc:
+            logger.warning("[WARP_CLI] tunnel cycle exception: %s", sanitize_log_text(exc))
             return False
 
     if not _cycle_warp_cli():
@@ -902,7 +930,11 @@ class PooledPatchrightSession:
                     else:
                         raise
 
-        self._create_context_on_browser()
+        try:
+            self._create_context_on_browser()
+        except Exception:
+            self._close_browser_and_context()
+            raise
 
     def _create_context_on_browser(self) -> None:
         """Create a fresh stealth BrowserContext with consent cookies and route blocking."""
@@ -925,7 +957,11 @@ class PooledPatchrightSession:
             except Exception:
                 pass
             self._context = None
-        self._create_context_on_browser()
+        try:
+            self._create_context_on_browser()
+        except Exception:
+            self._close_browser_and_context()
+            raise
 
     def _close_browser_and_context(self) -> None:
         for resource in (self._context, self._browser):
@@ -980,9 +1016,21 @@ class PooledPatchrightSession:
         if not _refresh_warp_tunnel(timeout_s=timeout_s):
             return False
 
+        prev_proxy = self.proxy_url
         self.proxy_url = self._warp_proxy_url
-        self._close_browser_and_context()
-        self._launch_browser_and_context()
+        try:
+            self._close_browser_and_context()
+            self._launch_browser_and_context()
+        except Exception as exc:
+            self.proxy_url = prev_proxy
+            self._close_browser_and_context()
+            logger.warning(
+                "[WARP_BOUNCE_BACK] Relaunch on WARP failed (%s); staying on direct.",
+                sanitize_log_text(exc),
+            )
+            return False
+
+        self._warp_reconnect_attempts = 0
         logger.warning(
             "[WARP_BOUNCE_BACK] Restored WARP tunnel after direct failures (attempt=%d/%d)",
             self._warp_bounce_back_attempts,
@@ -1021,7 +1069,11 @@ class PooledPatchrightSession:
         from patchright.sync_api import sync_playwright
 
         self._pw = sync_playwright().start()
-        self._launch_browser_and_context()
+        try:
+            self._launch_browser_and_context()
+        except Exception:
+            self.close()
+            raise
         return self
 
     def _handle_route(self, route: Any) -> None:
@@ -1945,8 +1997,11 @@ class PooledPatchrightSession:
             ):
                 try:
                     self._recycle_context_in_place()
-                except Exception:
-                    pass
+                except Exception as recycle_exc:
+                    logger.debug(
+                        "Context recycle after hard block failed: %s",
+                        sanitize_log_text(recycle_exc),
+                    )
         if retry_with_explicit_curr:
             explicit_url = normalize_flights_url(url, tfu=CHEAPEST_TFU, gl=gl_eff, curr=expected_curr)
             return self._scrape_slot_once(explicit_url, gl=gl_eff, _currency_retry=True)

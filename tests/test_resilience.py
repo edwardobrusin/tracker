@@ -439,3 +439,215 @@ def test_flight_tracker_workflow_rescue_pipeline() -> None:
         assert "--force-all" in raw_text
         assert "--fail-if-missing" in raw_text
 
+
+def test_rescue_slot_ids_file_propagates_plan_started_at_override(tmp_path: Path) -> None:
+    missing_out_path = tmp_path / "missing_slots.json"
+    plan_ts_str = "2026-12-21T12:00:00+00:00"
+    expected_plan_dt = datetime.datetime(2026, 12, 21, 12, 0, 0, tzinfo=datetime.timezone.utc)
+    missing_out_path.write_text(
+        json.dumps(
+            {
+                "plan_started_at": plan_ts_str,
+                "missing_count": 1,
+                "missing_slot_ids": [101],
+                "rescue_shards": 1,
+                "rescue_matrix": [0],
+                "shards": {"0": [101]},
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    # 1. main() parses plan_started_at and passes batch_started_at_override
+    with patch.object(
+        runner_mod,
+        "run_sharded_dispatcher",
+        return_value={"total_due": 1, "scraped_ok": 1, "interrupted": False},
+    ) as mock_disp:
+        rc = main(
+            [
+                "--slot-ids-file",
+                str(missing_out_path),
+                "--rescue-shard-index",
+                "0",
+                "--force-all",
+            ]
+        )
+    assert rc == 0
+    mock_disp.assert_called_once()
+    assert mock_disp.call_args.kwargs["batch_started_at_override"] == expected_plan_dt
+
+    # 2. run_sharded_dispatcher() uses override for batch_started_at while keeping real scraped_at
+    pkg = {
+        "shard_index": 0,
+        "total_shards": 1,
+        "all_active_destinations": [
+            {"id": 1, "name": "Dest1", "origin": "MEX", "destination": "MAD", "gl": "MX", "gl_pool": "MX"}
+        ],
+        "assigned_destinations": [
+            {"id": 1, "name": "Dest1", "origin": "MEX", "destination": "MAD", "gl": "MX", "gl_pool": "MX"}
+        ],
+        "due_slots": [
+            {
+                "id": 101,
+                "destination_id": 1,
+                "destination_name": "Dest1",
+                "origin": "MEX",
+                "destination": "MAD",
+                "gl": "MX",
+                "gl_pool": "MX",
+                "label": "D1-1",
+                "outbound_date": "2027-06-01",
+                "return_date": "2027-06-15",
+                "google_flights_url": "https://www.google.com/travel/flights?q=d1_1",
+            }
+        ],
+    }
+    captured_flush: dict[str, Any] = {}
+
+    def _fake_flush(*, ram_results: Any, batch_started_at: Any, failed_slot_ids: Any = None) -> dict[str, Any]:
+        captured_flush["batch_started_at"] = batch_started_at
+        captured_flush["ram_results"] = list(ram_results)
+        return {
+            "snapshots_inserted": len(ram_results),
+            "slots_updated": len(ram_results),
+            "failed_touched": 0,
+            "skipped_stale": 0,
+            "stale_slot_ids": [],
+        }
+
+    fake_sess = MagicMock()
+    fake_sess.proxy_url = None
+    fake_sess.start.return_value = fake_sess
+
+    with (
+        patch.object(runner_mod, "init_db"),
+        patch.object(runner_mod, "close_db_connection"),
+        patch.object(runner_mod, "fetch_shard_due_work_package", return_value=pkg),
+        patch.object(runner_mod, "get_proxy_pool", return_value=[None]),
+        patch.object(runner_mod, "PooledPatchrightSession", return_value=fake_sess),
+        patch.object(runner_mod, "scrape_date_slot_multi_gl", return_value=_make_offer(13000.0, "MX")),
+        patch.object(runner_mod, "flush_shard_results_batch", side_effect=_fake_flush),
+        patch.object(runner_mod, "evaluate_slot_alert_triggers", return_value=None),
+    ):
+        summary = run_sharded_dispatcher(
+            max_slots=1,
+            force_all=True,
+            slot_ids=[101],
+            batch_started_at_override=expected_plan_dt,
+        )
+
+    assert summary["scraped_ok"] == 1
+    assert captured_flush["batch_started_at"] == expected_plan_dt
+    assert captured_flush["ram_results"][0]["scraped_at"] != expected_plan_dt
+
+
+def test_refresh_warp_tunnel_sudo_fallback_and_connect_failure(caplog: Any) -> None:
+    # Case A: warp-cli returns rc=1, sudo -n warp-cli returns rc=0 -> succeeds
+    def _subproc_sudo_ok(cmd: list[str], **kwargs: Any) -> MagicMock:
+        if cmd[0] == "warp-cli":
+            return MagicMock(returncode=1, stdout="", stderr="Permission denied")
+        if cmd[:2] == ["sudo", "-n"]:
+            return MagicMock(returncode=0, stdout="", stderr="")
+        return MagicMock(returncode=0, stdout="", stderr="")
+
+    trace_seq = iter([(True, "104.28.1.1"), (True, "104.28.2.2")])
+    with (
+        patch.object(scraper_mod.shutil, "which", side_effect=lambda name: f"/usr/bin/{name}"),
+        patch.object(scraper_mod, "_probe_warp_trace", side_effect=lambda timeout_s=4.0: next(trace_seq)),
+        patch.object(scraper_mod.subprocess, "run", side_effect=_subproc_sudo_ok) as mock_run_a,
+        patch.object(scraper_mod.time, "sleep"),
+    ):
+        ok_a = scraper_mod._refresh_warp_tunnel(timeout_s=15.0)
+
+    assert ok_a is True
+    called_cmds = [call.args[0] for call in mock_run_a.call_args_list]
+    assert ["sudo", "-n", "warp-cli", "--accept-tos", "disconnect"] in called_cmds
+    assert ["sudo", "-n", "warp-cli", "--accept-tos", "connect"] in called_cmds
+
+    # Case B: both warp-cli connect and sudo -n warp-cli connect return rc=1 -> logs WARNING & returns False
+    def _subproc_connect_fail(cmd: list[str], **kwargs: Any) -> MagicMock:
+        if "connect" in cmd:
+            return MagicMock(returncode=1, stdout="", stderr="daemon unreachable")
+        return MagicMock(returncode=0, stdout="", stderr="")
+
+    caplog.clear()
+    with (
+        caplog.at_level(logging.WARNING, logger="flightpulse.scraper"),
+        patch.object(scraper_mod.shutil, "which", side_effect=lambda name: f"/usr/bin/{name}"),
+        patch.object(scraper_mod, "_probe_warp_trace", return_value=(True, "104.28.1.1")),
+        patch.object(scraper_mod.subprocess, "run", side_effect=_subproc_connect_fail),
+        patch.object(scraper_mod.time, "sleep"),
+    ):
+        ok_b = scraper_mod._refresh_warp_tunnel(timeout_s=15.0)
+
+    assert ok_b is False
+    assert any(
+        "[WARP_CLI]" in rec.message and "daemon unreachable" in rec.message
+        for rec in caplog.records
+    )
+
+
+def test_warp_bounce_back_resets_reconnect_attempts_and_handles_relaunch_failure() -> None:
+    warp_url = "socks5://127.0.0.1:40000"
+    sess = PooledPatchrightSession(proxy_url=warp_url, headless=True)
+    sess._context = MagicMock()
+    sess._context.cookies.return_value = []
+    sess._browser = MagicMock()
+    sess._warp_reconnect_attempts = 6
+    sess._launch_browser_and_context = MagicMock()  # type: ignore[method-assign]
+
+    # Case A: successful bounce-back resets _warp_reconnect_attempts to 0 and restores proxy_url
+    sess._switch_to_direct_in_place(preserve_cookies=False)
+    assert sess.proxy_url is None
+    with patch.object(scraper_mod, "_refresh_warp_tunnel", return_value=True):
+        assert sess.try_recover_warp_from_direct() is True
+    assert sess.proxy_url == warp_url
+    assert sess._warp_reconnect_attempts == 0
+
+    # Case B: relaunch failure restores proxy_url=None and does NOT reset _warp_reconnect_attempts
+    sess._switch_to_direct_in_place(preserve_cookies=False)
+    sess._warp_reconnect_attempts = 4
+    sess._launch_browser_and_context = MagicMock(side_effect=RuntimeError("chrome crash"))  # type: ignore[method-assign]
+    with patch.object(scraper_mod, "_refresh_warp_tunnel", return_value=True):
+        assert sess.try_recover_warp_from_direct() is False
+    assert sess.proxy_url is None
+    assert sess._warp_reconnect_attempts == 4
+
+
+def test_fetch_missing_slot_ids_since_applies_clock_skew_margin() -> None:
+    import src.db as db_mod
+
+    captured: dict[str, Any] = {}
+
+    class _FakeCursor:
+        def execute(self, query: Any, params: Any = None) -> None:
+            captured["query"] = str(query)
+            captured["params"] = params
+
+        def fetchall(self) -> list[dict[str, int]]:
+            return [{"id": 10}]
+
+        def __enter__(self) -> "_FakeCursor":
+            return self
+
+        def __exit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> None:
+            return None
+
+    class _FakeConn:
+        def cursor(self, *args: Any, **kwargs: Any) -> _FakeCursor:
+            return _FakeCursor()
+
+        def __enter__(self) -> "_FakeConn":
+            return self
+
+        def __exit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> None:
+            return None
+
+    with patch.object(db_mod, "get_connection", return_value=_FakeConn()):
+        missing = db_mod.fetch_missing_slot_ids_since([10, 11], "2026-12-21T12:00:00+00:00")
+
+    assert missing == [10]
+    assert captured["params"][0] == [10, 11]
+    assert captured["params"][1] == datetime.datetime(2026, 12, 21, 11, 59, 0, tzinfo=datetime.timezone.utc)
+
