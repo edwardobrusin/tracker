@@ -296,7 +296,7 @@ def test_audit_missing_exit_codes_and_slot_ids_file_dispatch(tmp_path: Path) -> 
     with (
         patch.object(runner_mod, "init_db"),
         patch.object(runner_mod, "close_db_connection"),
-        patch.object(runner_mod, "fetch_missing_slot_ids_since", return_value=[]),
+        patch.object(runner_mod, "fetch_missing_slots_since", return_value=[]),
     ):
         rc_ok = main(
             [
@@ -318,7 +318,7 @@ def test_audit_missing_exit_codes_and_slot_ids_file_dispatch(tmp_path: Path) -> 
     with (
         patch.object(runner_mod, "init_db"),
         patch.object(runner_mod, "close_db_connection"),
-        patch.object(runner_mod, "fetch_missing_slot_ids_since", return_value=[10, 11, 13]),
+        patch.object(runner_mod, "fetch_missing_slots_since", return_value=[(10, 1), (11, 1), (13, 2)]),
     ):
         rc_warn = main(
             [
@@ -347,7 +347,7 @@ def test_audit_missing_exit_codes_and_slot_ids_file_dispatch(tmp_path: Path) -> 
     with (
         patch.object(runner_mod, "init_db"),
         patch.object(runner_mod, "close_db_connection"),
-        patch.object(runner_mod, "fetch_missing_slot_ids_since", return_value=[10]),
+        patch.object(runner_mod, "fetch_missing_slots_since", return_value=[(10, 1)]),
     ):
         rc_fail = main(
             [
@@ -650,6 +650,143 @@ def test_fetch_missing_slot_ids_since_applies_clock_skew_margin() -> None:
     assert missing == [10]
     assert captured["params"][0] == [10, 11]
     assert captured["params"][1] == datetime.datetime(2026, 12, 21, 11, 59, 0, tzinfo=datetime.timezone.utc)
+
+
+def test_build_rescue_plan_respects_destination_boundaries() -> None:
+    slot_map_20 = {
+        **{sid: 1 for sid in range(101, 107)},
+        **{sid: 2 for sid in range(201, 207)},
+        **{sid: 3 for sid in range(301, 305)},
+        **{sid: 4 for sid in range(401, 405)},
+    }
+    ids_20 = list(slot_map_20.keys())
+    plan_20 = build_rescue_plan(
+        ids_20,
+        max_slots_per_shard=10,
+        max_rescue_shards=4,
+        slot_destination_map=slot_map_20,
+    )
+    assert plan_20["missing_count"] == 20
+    assert plan_20["rescue_shards"] == 2
+    assert plan_20["rescue_matrix"] == [0, 1]
+    assert [len(plan_20["shards"][str(i)]) for i in range(2)] == [10, 10]
+    flattened_20 = [sid for i in range(2) for sid in plan_20["shards"][str(i)]]
+    assert sorted(flattened_20) == sorted(ids_20)
+    assert len(flattened_20) == len(set(flattened_20))
+    for dest_id in (1, 2, 3, 4):
+        dest_shards = [
+            shard_key
+            for shard_key, shard_slots in plan_20["shards"].items()
+            if any(slot_map_20[sid] == dest_id for sid in shard_slots)
+        ]
+        assert len(dest_shards) == 1
+
+    slot_map_35 = {
+        dest_id * 100 + offset: dest_id
+        for dest_id in range(1, 6)
+        for offset in range(1, 8)
+    }
+    ids_35 = list(slot_map_35.keys())
+    plan_35 = build_rescue_plan(
+        ids_35,
+        max_slots_per_shard=10,
+        max_rescue_shards=4,
+        slot_destination_map=slot_map_35,
+    )
+    assert plan_35["missing_count"] == 35
+    assert plan_35["rescue_shards"] <= min(4, 5)
+    assert plan_35["rescue_shards"] == 4
+    assert sorted(len(plan_35["shards"][str(i)]) for i in range(4)) == [7, 7, 7, 14]
+    flattened_35 = [sid for i in range(4) for sid in plan_35["shards"][str(i)]]
+    assert sorted(flattened_35) == sorted(ids_35)
+    assert len(flattened_35) == len(set(flattened_35))
+    for dest_id in range(1, 6):
+        dest_shards = [
+            shard_key
+            for shard_key, shard_slots in plan_35["shards"].items()
+            if any(slot_map_35[sid] == dest_id for sid in shard_slots)
+        ]
+        assert len(dest_shards) == 1
+
+
+def test_audit_missing_passes_destination_boundaries_to_rescue_plan(tmp_path: Path) -> None:
+    manifest_path = tmp_path / "plan_manifest.json"
+    missing_out_path = tmp_path / "missing_slots.json"
+    gh_out_path = tmp_path / "github_output.txt"
+
+    missing_rows = [
+        (101, 1),
+        (102, 1),
+        (103, 1),
+        (104, 1),
+        (201, 2),
+        (202, 2),
+        (203, 2),
+        (204, 2),
+        (301, 3),
+        (302, 3),
+        (303, 3),
+        (304, 3),
+    ]
+    planned_ids = [sid for sid, _ in missing_rows]
+    slot_to_dest = dict(missing_rows)
+    manifest_path.write_text(
+        json.dumps(
+            {
+                "plan_started_at": "2026-12-23T12:00:00+00:00",
+                "total_due_slots": len(planned_ids),
+                "planned_slot_ids": planned_ids,
+                "force_all": True,
+                "max_slots": 500,
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    with (
+        patch.object(runner_mod, "init_db"),
+        patch.object(runner_mod, "close_db_connection"),
+        patch.object(runner_mod, "fetch_missing_slots_since", return_value=missing_rows),
+    ):
+        rc = main(
+            [
+                "--audit-missing",
+                "--plan-manifest",
+                str(manifest_path),
+                "--missing-out",
+                str(missing_out_path),
+                "--github-output",
+                str(gh_out_path),
+                "--max-slots-per-rescue-shard",
+                "6",
+                "--max-rescue-shards",
+                "4",
+            ]
+        )
+
+    assert rc == 0
+    payload = json.loads(missing_out_path.read_text(encoding="utf-8"))
+    assert list(payload.keys()) == [
+        "plan_started_at",
+        "missing_count",
+        "missing_slot_ids",
+        "rescue_shards",
+        "rescue_matrix",
+        "shards",
+    ]
+    assert payload["plan_started_at"] == "2026-12-23T12:00:00+00:00"
+    assert payload["missing_count"] == 12
+    assert payload["missing_slot_ids"] == planned_ids
+    assert payload["rescue_shards"] == 2
+    assert payload["rescue_matrix"] == [0, 1]
+    assert sorted(sid for s in payload["shards"].values() for sid in s) == sorted(planned_ids)
+    for dest_id in (1, 2, 3):
+        dest_shards = [
+            shard_key
+            for shard_key, shard_slots in payload["shards"].items()
+            if any(slot_to_dest[sid] == dest_id for sid in shard_slots)
+        ]
+        assert len(dest_shards) == 1
 
 
 def test_diagnostic_log_collector_sanitizes_counts_and_truncates() -> None:

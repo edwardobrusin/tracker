@@ -60,6 +60,7 @@ from src.db import (
     close_db_connection,
     estimate_destination_shard_weight,
     fetch_missing_slot_ids_since,
+    fetch_missing_slots_since,
     fetch_shard_due_work_package,
     flush_shard_results_batch,
     init_db,
@@ -1286,10 +1287,11 @@ def build_rescue_plan(
     missing_slot_ids: Sequence[int],
     max_slots_per_shard: int = 10,
     max_rescue_shards: int = 4,
+    slot_destination_map: dict[int, int] | None = None,
 ) -> dict[str, Any]:
     """
-    Partition `missing_slot_ids` into balanced contiguous rescue shards capped at
-    `max_rescue_shards`, preserving order so slots from the same destination stay together.
+    Partition `missing_slot_ids` into balanced rescue shards capped at `max_rescue_shards`.
+    When `slot_destination_map` is provided, each destination is kept atomic via LPT bin-packing.
     """
     clean_ids = [int(sid) for sid in missing_slot_ids]
     if not clean_ids:
@@ -1302,20 +1304,48 @@ def build_rescue_plan(
 
     cap_per_shard = max(1, int(max_slots_per_shard))
     cap_shards = max(1, int(max_rescue_shards))
-    n_shards = min(cap_shards, max(1, math.ceil(len(clean_ids) / cap_per_shard)), len(clean_ids))
 
-    base, rem = divmod(len(clean_ids), n_shards)
-    shards: dict[str, list[int]] = {}
-    offset = 0
-    for idx in range(n_shards):
-        size = base + (1 if idx < rem else 0)
-        shards[str(idx)] = clean_ids[offset : offset + size]
-        offset += size
+    if slot_destination_map is None:
+        n_shards = min(cap_shards, max(1, math.ceil(len(clean_ids) / cap_per_shard)), len(clean_ids))
+        base, rem = divmod(len(clean_ids), n_shards)
+        shards: dict[str, list[int]] = {}
+        offset = 0
+        for idx in range(n_shards):
+            size = base + (1 if idx < rem else 0)
+            shards[str(idx)] = clean_ids[offset : offset + size]
+            offset += size
+        return {
+            "missing_count": len(clean_ids),
+            "rescue_shards": n_shards,
+            "rescue_matrix": list(range(n_shards)),
+            "shards": shards,
+        }
 
+    grouped: dict[int, list[int]] = {}
+    groups: list[tuple[tuple[int, int], list[int]]] = []
+    for pos, sid in enumerate(clean_ids):
+        raw_dest = slot_destination_map.get(sid)
+        dest_id = int(raw_dest) if raw_dest is not None else 0
+        if dest_id > 0:
+            if dest_id not in grouped:
+                grouped[dest_id] = []
+                groups.append(((0, dest_id), grouped[dest_id]))
+            grouped[dest_id].append(sid)
+        else:
+            groups.append(((1, pos), [sid]))
+
+    n_shards = min(cap_shards, len(groups), max(1, math.ceil(len(clean_ids) / cap_per_shard)))
+    ordered_groups = sorted(groups, key=lambda item: (-len(item[1]), item[0]))
+    buckets: list[list[int]] = [[] for _ in range(n_shards)]
+    for _, group_slots in ordered_groups:
+        target_idx = min(range(n_shards), key=lambda idx: (len(buckets[idx]), idx))
+        buckets[target_idx].extend(group_slots)
+
+    shards = {str(idx): bucket for idx, bucket in enumerate(buckets) if bucket}
     return {
         "missing_count": len(clean_ids),
-        "rescue_shards": n_shards,
-        "rescue_matrix": list(range(n_shards)),
+        "rescue_shards": len(shards),
+        "rescue_matrix": list(range(len(shards))),
         "shards": shards,
     }
 
@@ -1414,13 +1444,16 @@ def audit_missing_slots(
     plan_started_at = str(manifest.get("plan_started_at") or "")
 
     init_db()
-    missing_slot_ids = fetch_missing_slot_ids_since(planned_slot_ids, plan_started_at)
+    missing_rows = fetch_missing_slots_since(planned_slot_ids, plan_started_at)
     close_db_connection()
 
+    missing_slot_ids = [sid for sid, _ in missing_rows]
+    slot_destination_map = {sid: did for sid, did in missing_rows if did > 0}
     rescue_plan = build_rescue_plan(
         missing_slot_ids,
         max_slots_per_shard=max_slots_per_rescue_shard,
         max_rescue_shards=max_rescue_shards,
+        slot_destination_map=slot_destination_map,
     )
     result = {
         "plan_started_at": plan_started_at,

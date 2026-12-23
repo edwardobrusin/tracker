@@ -1675,13 +1675,13 @@ def fetch_shard_due_work_package(
     return cast(dict[str, Any], _execute_with_neon_retry("fetch_shard_due_work_package", _op))
 
 
-def fetch_missing_slot_ids_since(
+def fetch_missing_slots_since(
     planned_slot_ids: Sequence[int],
     since_ts: datetime.datetime | str,
-) -> list[int]:
+) -> list[tuple[int, int]]:
     """
-    Return active `date_slots.id` from `planned_slot_ids` (ordered by `destination_id, id`)
-    that have no `price_snapshots` recorded at or after `since_ts`.
+    Return active `(date_slots.id, date_slots.destination_id)` pairs from `planned_slot_ids`
+    (ordered by `destination_id, id`) that have no `price_snapshots` recorded at or after `since_ts`.
     """
     clean_ids: list[int] = []
     seen_ids: set[int] = set()
@@ -1704,12 +1704,12 @@ def fetch_missing_slot_ids_since(
         utc_ts = parsed_ts.astimezone(datetime.timezone.utc)
     query_ts = utc_ts - datetime.timedelta(seconds=60)
 
-    def _op() -> list[int]:
+    def _op() -> list[tuple[int, int]]:
         with get_connection() as conn:
             with conn.cursor() as cur:
                 cur.execute(
                     """
-                    SELECT ds.id
+                    SELECT ds.id, ds.destination_id
                     FROM date_slots ds
                     JOIN destinations d ON d.id = ds.destination_id
                     WHERE ds.id = ANY(%s)
@@ -1726,9 +1726,31 @@ def fetch_missing_slot_ids_since(
                     (clean_ids, query_ts),
                 )
                 rows = cur.fetchall() or []
-        return [int(row["id"] if isinstance(row, Mapping) else row[0]) for row in rows]
+        result: list[tuple[int, int]] = []
+        for row in rows:
+            if isinstance(row, Mapping):
+                sid = int(row["id"])
+                raw_dest = row.get("destination_id", 0)
+                did = int(raw_dest) if raw_dest is not None else 0
+            else:
+                sid = int(row[0])
+                did = int(row[1]) if len(row) >= 2 and row[1] is not None else 0
+            result.append((sid, did))
+        return result
 
-    return cast(list[int], _execute_with_neon_retry("fetch_missing_slot_ids_since", _op))
+    return cast(list[tuple[int, int]], _execute_with_neon_retry("fetch_missing_slots_since", _op))
+
+
+def fetch_missing_slot_ids_since(
+    planned_slot_ids: Sequence[int],
+    since_ts: datetime.datetime | str,
+) -> list[int]:
+    """
+    Return active `date_slots.id` from `planned_slot_ids` (ordered by `destination_id, id`)
+    that have no `price_snapshots` recorded at or after `since_ts`.
+    """
+    rows = fetch_missing_slots_since(planned_slot_ids, since_ts)
+    return [slot_id for slot_id, _ in rows]
 
 
 # ==============================================================================
