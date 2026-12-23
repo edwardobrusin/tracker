@@ -49,6 +49,7 @@
 │   └── config.toml                     # Tema oscuro ejecutivo y configuración del servidor Streamlit
 ├── scripts/
 │   ├── benchmark_http_vs_browser.py    # Benchmark A/B empírico solo-lectura: Patchright Browser vs HTTP curl_cffi ds:1
+│   ├── consolidate_diagnostics.py      # Consolidador de diagnósticos por shard en run_diagnostics.md y $GITHUB_STEP_SUMMARY
 │   └── simulate_alert_triggers.py      # Auditoría de BD y simulación lossless con rollback de triggers de alerta
 ├── skills/                             # Skills locales de diseño UI/UX para asistentes de IA (no usados en runtime)
 │   ├── emil-desing-eng/
@@ -67,12 +68,13 @@
 │   └── runner.py                       # CLI y orquestador de 3 fases en RAM con ProxyCircuitBreaker y señales
 ├── tests/
 │   ├── test_dashboard_performance.py   # Suite de benchmarks/integración (bench_1–bench_43) DB/UI/Scraper
-│   └── test_resilience.py              # Suite unitaria de resiliencia (10 tests: WARP, CB, auditoría y rescate)
+│   └── test_resilience.py              # Suite unitaria de resiliencia (20 tests: WARP, CB, diagnóstico, CI y rescate)
 ├── pytest.ini                          # Configuración de pytest (testpaths=tests, norecursedirs=skills tmp scratch .git)
 ├── tmp/                                # Artefactos temporales locales (ignorado por Git; ej. benchmark_ab.csv)
 ├── scratch/                            # Notas/archivos temporales locales (ignorado por Git)
 ├── app.py                              # Aplicación web Streamlit (Executive Control Center)
 ├── requirements.txt                    # Dependencias Python de producción y testing
+├── requirements-lite.txt               # Dependencias mínimas (psycopg[binary] + python-dotenv) para jobs ligeros de CI
 ├── .env.example                        # Plantilla documentada de variables de entorno
 ├── .gitignore                          # Exclusiones (.env, __pycache__, .venv, *.log, tmp/, scratch/)
 └── README.md                           # Este documento
@@ -160,7 +162,7 @@ Serie temporal histórica de cada escaneo exitoso.
   - `id SERIAL PRIMARY KEY`, `date_slot_id -> date_slots(id) ON DELETE CASCADE`, `destination_id -> destinations(id) ON DELETE CASCADE`, `scraped_at TIMESTAMPTZ DEFAULT NOW()`.
   - Datos de pestaña Más baratos: `cheapest_tab_price NOT NULL`, `cheapest_airline`, `cheapest_stops`, `cheapest_duration`, `cheapest_dep_arr`, `origin_airport`, `destination_airport`.
   - Datos de pestaña Mejores: `best_tab_price`, `best_airline`, `best_stops`, `best_duration`, `best_origin_airport`, `best_destination_airport`.
-  - Metadatos: `is_self_transfer`, `winning_gl VARCHAR(8) DEFAULT 'MX'`, `extraction_source VARCHAR(30)`, `raw_top_offers JSONB` (top 3 ofertas en dict).
+  - Metadatos: `is_self_transfer`, `winning_gl VARCHAR(8) DEFAULT 'MX'`, `extraction_source VARCHAR(30)`, `raw_top_offers JSONB` (se persiste vacío `[]` por defecto para reducir almacenamiento/egress; opt-in vía `STORE_RAW_TOP_OFFERS=true`).
 - **Idempotencia en Fase 3:** `flush_shard_results_batch()` bloquea los `date_slots` existentes con `FOR KEY SHARE` (omitiendo slots eliminados durante el scraping) e inserta usando `ON CONFLICT (date_slot_id, scraped_at) DO NOTHING` con conteo exacto vía `RETURNING id` + `cur.nextset()` (respaldado por deduplicación defensiva en migración) para evitar duplicados ante reintentos de conexión a Neon (`_execute_with_neon_retry`, hasta 4 intentos con backoff `2s, 4s, 8s`).
 - **Índices:** `PRIMARY KEY (id)`, `idx_price_snapshots_slot_time (date_slot_id, scraped_at DESC)`, `idx_price_snapshots_dest_time (destination_id, scraped_at DESC)`, `idx_price_snapshots_slot_scraped_unique` (`UNIQUE` sobre `(date_slot_id, scraped_at)`) e `idx_price_snapshots_scraped_source (scraped_at DESC) INCLUDE (extraction_source)`.
 
@@ -170,8 +172,8 @@ Bitácora de alertas despachadas a Telegram.
 - **Índices:** `PRIMARY KEY (id)`, `idx_alert_logs_dest_sent (destination_id, sent_at DESC)`, `idx_alert_logs_slot_sent (date_slot_id, sent_at DESC)` e `idx_alert_logs_sent_at (sent_at DESC)`.
 
 ### Consultas de Cola, Auditoría de Faltantes y Optimizaciones de Acceso
-- `fetch_shard_due_work_package(shard_index, total_shards, force_all, max_slots, due_grace_minutes, destination_id=None, slot_id=None, slot_ids=None)`: lectura única de Fase 1 (envuelta en `_execute_with_neon_retry`). Si se especifica `slot_ids` (usado por `rescue-missing` vía `--slot-ids-file`), `slot_id` o `destination_id`, omite el particionado `assign_destinations_to_shard` y selecciona directamente los slots activos objetivo dentro de la ventana `<= 330` días junto con sus baselines históricos (`historical_min_price`, `prev_effective_price`, `last_alerted_price`, `last_atl_alerted_price`). `fetch_due_date_slots(...)` permanece como helper auxiliar con el mismo filtro de ventana de `330` días.
-- `fetch_missing_slot_ids_since(planned_slot_ids, since_ts)`: devuelve los `date_slots.id` activos (con destino padre activo, ordenados por `destination_id ASC, id ASC`) que no registran ningún snapshot en `price_snapshots` con `scraped_at >= since_ts - 60s` (margen defensivo de `-60s` por *clock skew* entre runners y Neon), protegido por `_execute_with_neon_retry`.
+- `fetch_shard_due_work_package(shard_index, total_shards, force_all, max_slots, due_grace_minutes, destination_id=None, slot_id=None, slot_ids=None)`: lectura única de Fase 1 (envuelta en `_execute_with_neon_retry`). Si se especifica `slot_ids` (usado por `rescue-missing` vía `--slot-ids-file`), `slot_id` o `destination_id`, omite el particionado `assign_destinations_to_shard` y selecciona directamente los slots activos objetivo dentro de la ventana `<= 330` días junto con sus baselines históricos (`historical_min_price`, `prev_effective_price`, `last_alerted_price`, `last_atl_alerted_price`).
+- `fetch_missing_slots_since(planned_slot_ids, since_ts)` y `fetch_missing_slot_ids_since(planned_slot_ids, since_ts)`: devuelven los pares `(date_slots.id, date_slots.destination_id)` o solo los `date_slots.id` activos (con destino padre activo, ordenados por `destination_id ASC, id ASC`) que no registran ningún snapshot en `price_snapshots` con `scraped_at >= since_ts - 60s` (margen defensivo de `-60s` por *clock skew* entre runners y Neon), protegidos por `_execute_with_neon_retry`.
 - `_ReusableConnectionContext`: mantiene una conexión `psycopg` thread-local reutilizable (`_IDLE_RECONNECT_SECONDS = 45.0` con keepalive `SELECT 1;`).
 - `_READ_CACHE`: caché en memoria de `30.0s` para `list_destinations`, `list_date_slots`, `get_snapshots_for_destination`, `get_recent_alert_logs` y `get_dashboard_summary`. Se invalida automáticamente (`clear_db_cache()`) en toda escritura.
 - `get_snapshots_for_destination()` omite `raw_top_offers` por defecto (`include_raw_offers=False`) para reducir payload de lectura en el dashboard.
@@ -194,6 +196,7 @@ Bitácora de alertas despachadas a Telegram.
   - `parse_proxy_list_raw()` acepta `http(s)://...`, `socks5://...`, `ip:port:user:pass` o `ip:port` separados por coma o salto de línea.
   - `interleave_proxies_by_account()` agrupa por usuario (`get_proxy_account`) e intercala round-robin (`A_0, B_0, A_1, B_1...`) con rotación inicial aleatoria por ejecución.
   - `verify_proxy_tunnel()` cachea por `300s` un handshake TCP/HTTP `CONNECT www.google.com:443` detectando bloqueos FortiGate 403, HTTP 402 (cuota) o HTTP 407 (auth).
+  - **Persistencia opcional de ofertas crudas:** `STORE_RAW_TOP_OFFERS` (default `False`) controla si `price_snapshots.raw_top_offers` se guarda completo o vacío (`[]`).
   - **Seguridad en logs:** `redact_proxy_for_log()`, `redact_account_for_log()` y `sanitize_log_text()` enmascaran cualquier usuario, contraseña, IP o puerto antes de imprimir logs o mostrar errores en UI.
 
 ### `src/tfs_builder.py`
@@ -242,7 +245,7 @@ Bitácora de alertas despachadas a Telegram.
 - **Resiliencia y Rotación WARP:**
   - Rotación efectiva de IP por prefijo IPv6 `/32` (y `/24` en IPv4) vía `_warp_ip_bucket()`.
   - Retención endurecida (`_max_warp_reconnects = 6`, `_warp_reconnect_cooldown_s = 25.0`) y fallback automático `sudo -n warp-cli` con registro de `returncode`/`stderr` (`[WARP_CLI]`).
-  - Rebote reversible `direct -> WARP` vía `try_recover_warp_from_direct()` (`_max_warp_bounce_backs = 2` por shard), reseteando `_warp_reconnect_attempts` al recuperar y restaurando `proxy_url = None` con limpieza de procesos si falla el relanzamiento.
+  - Rebote reversible `direct -> WARP` vía `try_recover_warp_from_direct()` (`_max_warp_bounce_backs = 2` por shard), reseteando `_warp_reconnect_attempts` al recuperar y restaurando `proxy_url = None` con limpieza de procesos si falla el relanzamiento. `PooledPatchrightSession` acepta `warp_proxy_url`, permitiendo `[WARP_BOUNCE_BACK]` incluso en shards que arrancaron en frío en `direct`.
 
 ### `src/alerts.py`
 - **Elegibilidad:** Ignora slots `FUTURE_RELEASE` (>330d) y slots con `is_self_transfer=True` si `filter_config["hide_self_transfer"]` está activo.
@@ -260,6 +263,9 @@ Bitácora de alertas despachadas a Telegram.
   - Cuando ya no quedan canales adicionales de escalamiento y un destino acumula `3` fallos consecutivos, dispara `[CIRCUIT_BREAKER]`: salta los slots restantes de ese destino (`circuit_skipped`, sin agregarlos a `ram_failed_slot_ids` para no sellar su `last_checked_at`). Si ocurre con sesión aún fría (`scraped_ok == 0` y `soft_budget_seconds > 0`), registra tanto los slots fallidos como los omitidos del destino en `cb_recovery_candidates`.
   - Tanto al dispararse `[CIRCUIT_BREAKER]` estando en `direct` como al acumular `3` fallos consecutivos de slots en `direct` (`consecutive_direct_slot_failures >= 3`), intenta `try_recover_warp_from_direct()` (hasta `2` rebotes por shard), reseteando los contadores de fallos consecutivos si recupera el túnel WARP.
   - Al finalizar el recorrido principal de Fase 2, si la sesión ya calentó (`scraped_ok > 0`, `not interrupted` y `stop_reason() is None`), ejecuta hasta dos pases `[WARM_RECOVERY]`: (1) reintenta hasta `3` slots fallidos individuales (`failed_for_recovery`) cuando quedan `>= 180s` de presupuesto, y (2) reintenta `cb_recovery_candidates` cuando `soft_budget_seconds > 0` y quedan `>= 240s` (si un slot originalmente `was_circuit_skipped` vuelve a fallar, permanece en `circuit_skipped` sin contaminar `ram_failed_slot_ids`).
+- **Colector de diagnósticos (`_DiagnosticLogCollector`):** Cuando se pasa `--diagnostics-out`, adjunta un handler al logger `flightpulse` que captura hasta `120` eventos y contabiliza tags críticos (`warp_cli`, `warp_fail_diag`, `warp_refresh`, `warp_bounce_back`, `circuit_breaker`, `warm_recovery`, `neon_retry`, `hard_block`, `empty_shell` —incluyendo tanto `empty_shell` como `empty_dom`—, `currency_mismatch`, `all_3_layers_failed`, `errors` y `warnings`).
+- **Particionamiento atómico de rescate (`build_rescue_plan`):** Cuando recibe `slot_destination_map` (alimentado por `fetch_missing_slots_since`), agrupa los slots faltantes por `destination_id` y los reparte con bin-packing LPT (`max_rescue_shards`) para evitar dividir un mismo destino en 2 digests de Telegram.
+- **Persistencia `raw_top_offers`:** En Fase 3 guarda `list(scrape_res.raw_top_offers)` solo si `STORE_RAW_TOP_OFFERS=true`; en caso contrario persiste `[]` para minimizar escritura y egress en Neon.
 - **Señales cooperativas y presupuesto suave (`_signal_handler` + `soft_budget_seconds`):** En el hilo principal instala `_signal_handler` para `SIGTERM` y `SIGINT`, el cual activa el flag suave `shutdown_state["signal"]` (sin lanzar excepción asíncrona en medio de Playwright; `_GracefulShutdown` solo permanece como guarda defensiva de `except`). `stop_reason()` evalúa dicho flag junto a `soft_budget_seconds` (`2100s` por defecto en matriz principal, `1200s` en rescate, `0` desactiva) antes de cada destino, slot, mercado adicional en Multi-GL (`should_stop`) y pase `[WARM_RECOVERY]`, deteniendo limpiamente (`[GRACEFUL_STOP]`, `interrupted=True`), restaurando los handlers originales y ejecutando el flush parcial del buffer RAM en el bloque `finally` (Fase 3).
 - **Flags CLI (`python -m src.runner`, verificados contra `parse_args()`):**
   - `--max-slots N` (máximo de `date_slots` vencidos a procesar en este shard; default `500`)
@@ -285,6 +291,7 @@ Bitácora de alertas despachadas a Telegram.
   - `--fail-if-missing` (sale con código `1` en `--audit-missing` si `missing_count > 0`)
   - `--slot-ids-file PATH` (archivo `missing_slots.json` para despachar rescate focalizado y sellar `batch_started_at_override = plan_started_at`)
   - `--rescue-shard-index K` (índice base 0 del shard dentro de `--slot-ids-file`; default `-1` = todos los `missing_slot_ids`)
+  - `--diagnostics-out PATH` (escribe un JSON estructurado de diagnóstico del shard con conteos de tags y eventos capturados por `_DiagnosticLogCollector`)
 
 ### `app.py`
 - **Acceso:** Protegido por `APP_PASSWORD` vía `hmac.compare_digest`.
@@ -294,15 +301,16 @@ Bitácora de alertas despachadas a Telegram.
   - Paso 1: Crear/editar/eliminar destino, `gl_pool` multiselect (`SUPPORTED_GL_MARKETS = MX, IT, DE, ES, US`), cabina, intervalo (`60, 180, 240, 360` min) y `FilterProfile` completo, con validación anti-duplicados.
   - Paso 2: Bandeja de fechas guardadas, casilla `Reemplazar fechas actuales`, y 4 modos: **Calendario** (staging tray + botones `+7 días` y `+4 semanas`), **Pegar fechas** (`parse_bulk_date_lines` bulk por salto de línea con formato estricto `dd/mm/aaaa - dd/mm/aaaa` para `round-trip` o `dd/mm/aaaa` para `one-way`), **Generador automático** (`generate_date_matrix`) y **Pegar URLs** (`parse_pasted_urls`).
 - **Tab 3 — Escáner y Alertas (`@st.fragment`):**
-  - Escáner en vivo (por destino, por `date_slot` o lote de cola vencida `1..25` slots) ejecutado en `ThreadPoolExecutor` con barra de progreso.
+  - Escáner en vivo (por destino, por `date_slot` o lote de cola vencida `1..25` slots) ejecutado en `ThreadPoolExecutor` con barra de progreso. Al finalizar, guarda el resumen en `st.session_state["tab3_last_scan_summary"]` (mostrando botón para limpiar el resultado) y dispara `st.rerun(scope="app")` para refrescar inmediatamente el Top Metrics Ribbon y la Tab 1.
   - Probador de tarjeta digest en Telegram (`send_test_digest_alert`).
   - Distribución de `extraction_source` (últimos 7 días), tabla de `alert_logs` (últimas 40) y herramienta de diagnóstico de red/proxies (`test_proxy_connection`).
 
 ### `scripts/` y `tests/`
 - `scripts/benchmark_http_vs_browser.py`: Compara modo Browser vs HTTP `curl_cffi` `ds:1` en modo 100% solo lectura y sin consumir Webshare (`PROXY_LIST=""`), midiendo bytes transferidos vía CDP `Network.loadingFinished` y guardando resultados en `tmp/benchmark_ab.csv`.
+- `scripts/consolidate_diagnostics.py`: Consolida los artefactos JSON por shard (`diag-scan-*` / `diag-rescue-*`), `plan_manifest.json` y los manifiestos de faltantes en un reporte único `run_diagnostics.md` y lo publica en `$GITHUB_STEP_SUMMARY`.
 - `scripts/simulate_alert_triggers.py`: Audita cotas MIN/MAX/Meta por destino en Neon y ejecuta simulaciones de `TARGET_BREACH`, `ALL_TIME_LOW` y supresión `-0.5%` restaurando exactamente `date_slots`, `destinations`, `price_snapshots` y `alert_logs` en `finally`.
-- `tests/test_dashboard_performance.py`: Suite de benchmarks/integración (`bench_1`–`bench_43`, incluyendo `bench_29` idempotente) que valida pooling DB, caché 30s, CRUD completo, `AppTest` de Streamlit, `ProxyCircuitBreaker`, triggers y HTML de alertas, redacción de proxies, consolidación de ofertas, espera directa de `CHEAPEST_TFU`, sharding dinámico y bin-packing ponderado, competencia Multi-GL, flujo de 3 fases `[NEON_SLEEP]`, retry Neon, escudo anti-divisa extranjera, parser bulk de fechas (`parse_bulk_date_lines`), diagnóstico WARP, bucket IPv6 y recuperación en caliente.
-- `tests/test_resilience.py`: Suite unitaria de 10 tests (sin red ni BD) que cubre retención/cooldown de WARP, rebote reversible `direct -> WARP`, fallback `sudo -n warp-cli`, `[WARM_RECOVERY]` de `[CIRCUIT_BREAKER]`, margen de *clock skew* en `fetch_missing_slot_ids_since`, partición de rescate, propagación de `batch_started_at_override` y contrato del workflow de 5 jobs.
+- `tests/test_dashboard_performance.py`: Suite de benchmarks/integración (`bench_1`–`bench_43`, incluyendo `bench_29` idempotente y `bench_9` desacoplado de `PROXY_LIST` local) que valida pooling DB, caché 30s, CRUD completo, `AppTest` de Streamlit, `ProxyCircuitBreaker`, triggers y HTML de alertas, redacción de proxies, consolidación de ofertas, espera directa de `CHEAPEST_TFU`, sharding dinámico y bin-packing ponderado, competencia Multi-GL, flujo de 3 fases `[NEON_SLEEP]`, retry Neon, escudo anti-divisa extranjera, parser bulk de fechas (`parse_bulk_date_lines`), diagnóstico WARP, bucket IPv6 y recuperación en caliente.
+- `tests/test_resilience.py`: Suite unitaria de 20 tests (sin red ni BD) que cubre retención/cooldown de WARP, rebote reversible `direct -> WARP` (incluso desde arranque en frío `direct`), fallback `sudo -n warp-cli`, `[WARM_RECOVERY]` de `[CIRCUIT_BREAKER]`, margen de *clock skew* en `fetch_missing_slot_ids_since`/`fetch_missing_slots_since`, partición LPT de rescate por `destination_id`, propagación de `batch_started_at_override`, `STORE_RAW_TOP_OFFERS`, `requirements-lite.txt`, consolidación de diagnósticos (`empty_shell`/`empty_dom` y tags críticos) y contrato del workflow de 5 jobs.
 
 ---
 
@@ -335,6 +343,8 @@ plan-shards ──► scan-flight-matrix (matrix dinámica, continue-on-error: t
   - Instala `xvfb`, `libgbm1`, `libasound2t64` solo si faltan (`--no-upgrade --no-install-recommends`) y omite reinstalar Chrome si `google-chrome` ya existe en el runner (fallback a `patchright install chrome || patchright install chromium`).
   - Instala e inicia `cloudflare-warp` con `--no-install-recommends` y `timeout-minutes: 2` en modo proxy local en el puerto `40000` (`continue-on-error: true`, con fallback automático a conexión directa si WARP falla o expira).
   - Ejecuta `xvfb-run --auto-servernum --server-args="-screen 0 1920x1080x24" python -m src.runner ...` con `HEADLESS_MODE='false'` y `SOCKS5_PROXY='socks5://127.0.0.1:40000'`.
+  - **Jobs ligeros con `requirements-lite.txt`:** `plan-shards`, `audit-missing` y `verify-complete` instalan únicamente `requirements-lite.txt` (`psycopg[binary]` + `python-dotenv`) con caché de pip dedicada (`cache-dependency-path: requirements-lite.txt`).
+  - **Diagnósticos consolidados por corrida:** `scan-flight-matrix` y `rescue-missing` ejecutan el runner con `--diagnostics-out` y suben artefactos temporales `diag-scan-*` / `diag-rescue-*` (`retention-days: 1`). Al cerrar la corrida (`audit-missing` cuando `missing_count == 0`, o `verify-complete` en el resto de casos), `scripts/consolidate_diagnostics.py` consolida todo en el artefacto único `run-diagnostics` (`run_diagnostics.md`, `retention-days: 7`) y publica el resumen en `$GITHUB_STEP_SUMMARY`.
   - **Canales de red en CI:** `PROXY_LIST` fue retirado del workflow de GitHub Actions; los runners en producción operan únicamente con `[WARP (Tier 1), Direct (Tier 2)]`.
 - **Secrets requeridos en GitHub (`Settings → Secrets and variables → Actions`):**
   - `DATABASE_URL`
@@ -363,6 +373,7 @@ plan-shards ──► scan-flight-matrix (matrix dinámica, continue-on-error: t
 | `SOCKS5_PROXY` | No | `""` (`.env.example`: `socks5://127.0.0.1:40000`) | Proxy Nivel 1 (Cloudflare WARP local). |
 | `PROXY_LIST` | No | `""` | Lista opcional de proxies Nivel 3 (`http://user:pass@ip:port` o `ip:port:user:pass`) soportada en código para entornos locales/custom; retirada del workflow de GitHub Actions (donde los runners operan con `[WARP (Tier 1), Direct (Tier 2)]`). |
 | `HEADLESS_MODE` | No | `"true"` (`.env.example` / CI: `false`) | Modo headless del navegador (`false` bajo `xvfb-run` para máximo stealth). |
+| `STORE_RAW_TOP_OFFERS` | No | `"false"` | Opt-in para persistir `raw_top_offers` en `price_snapshots` (`[]` por defecto). |
 | `NAVIGATION_TIMEOUT_MS` | No | `35000` | Timeout de carga de página en milisegundos. |
 | `CHEAPEST_TAB_WAIT_MS` | No | `1500` | Constante de espera auxiliar para la pestaña Cheapest. |
 | `LOG_LEVEL` | No | `"INFO"` | Nivel de logging de Python (`DEBUG`, `INFO`, `WARNING`, `ERROR`). |
@@ -398,7 +409,7 @@ python -m src.runner --shard-index 0 --total-shards 4 --max-slots 500 --soft-bud
 streamlit run app.py
 
 # 8. Ejecutar tests unitarios aislados (pytest.ini excluye skills/, tmp/, scratch/)
-# Cubre tests/test_resilience.py (10 tests)
+# Cubre tests/test_resilience.py (20 tests)
 python -m pytest -q
 
 # 9. Ejecutar la suite completa de benchmarks/integración (bench_1–bench_43, inc. bench_29 idempotente)
@@ -419,7 +430,7 @@ Cualquier cambio futuro al repositorio debe preservar estas invariantes:
 1. **Arquitectura 3-Fases `[NEON_SLEEP]`:** En `src/runner.py`, la Fase 2 nunca debe abrir conexiones ni ejecutar queries a PostgreSQL. Toda lectura va antes de `close_db_connection()` en Fase 1 y toda escritura/alerta va en el `finally` de Fase 3.
 2. **Privacidad y Redacción de Proxies:** Toda excepción o mensaje de log que involucre canales de red debe pasar por `redact_proxy_for_log()`, `redact_account_for_log()` o `sanitize_log_text()`. Nunca imprimir `PROXY_LIST` ni URLs `user:pass@ip:port` en stdout/stderr (los logs de GitHub Actions pueden ser públicos).
 3. **Escudo de Moneda y Corredor:** Nunca aceptar ofertas cuya moneda en `aria-label`, nodo de precio o token `ds:1` difiera de `expected_currency`, ni ofertas con aeropuertos fuera de los IATAs del corredor `N:M` codificados en `?tfs=`.
-4. **Ventana de 330 Días:** Los slots `FUTURE_RELEASE` (`> 330` días) no deben incluirse en la consulta activa de colas por shard (`fetch_shard_due_work_package`, ni en el helper auxiliar `fetch_due_date_slots` que subsiste en `src/db.py`) ni en alertas de Telegram (`evaluate_slot_alert_triggers`, `format_consolidated_destination_digest`).
+4. **Ventana de 330 Días:** Los slots `FUTURE_RELEASE` (`> 330` días) no deben incluirse en la consulta activa de colas por shard (`fetch_shard_due_work_package`) ni en alertas de Telegram (`evaluate_slot_alert_triggers`, `format_consolidated_destination_digest`).
 5. **URLs de Reserva Dinámicas:** Todo enlace a Google Flights generado para UI o Telegram debe construirse con `normalize_flights_url(..., tfu=CHEAPEST_TFU, gl=winning_gl)` para abrir exactamente la vista y mercado donde ganó la tarifa.
 6. **Gráficos Históricos en `app.py`:** Mantener los gráficos de evolución histórica en modo solo-línea (`mode="lines"`, sin `markers=True` ni `mode="lines+markers"`), validado explícitamente por `tests/test_dashboard_performance.py` (`bench_30`).
 7. **Límites de Capacidad y Caché DB:** Toda nueva mutación SQL en `src/db.py` debe llamar a `clear_db_cache()` tras `commit()`, respetar los límites `MAX_DESTINATIONS` (`50`) y `MAX_SLOTS_PER_DESTINATION` (`10`), y usar `_execute_with_neon_retry` en rutas críticas del runner.
