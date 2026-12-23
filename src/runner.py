@@ -60,7 +60,6 @@ from src.db import (
     assign_destinations_to_shard,
     close_db_connection,
     estimate_destination_shard_weight,
-    fetch_missing_slot_ids_since,
     fetch_missing_slots_since,
     fetch_shard_due_work_package,
     flush_shard_results_batch,

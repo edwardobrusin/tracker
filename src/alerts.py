@@ -42,7 +42,6 @@ from src.db import (
     get_destination,
     list_date_slots,
     list_destinations,
-    record_alert_and_update_slots,
 )
 from src.tfs_builder import (
     CHEAPEST_TFU,
@@ -387,50 +386,6 @@ def send_telegram_message(html_text: str) -> tuple[bool, str]:
     except Exception as exc:
         logger.error("Telegram API request failed: %s", exc)
         return False, str(exc)
-
-
-def dispatch_destination_digest(
-    destination_meta: dict[str, Any],
-    triggered_slots: list[dict[str, Any]],
-) -> bool:
-    """
-    Build and send ONE compact HTML Telegram message for all triggered active slots
-    of a destination, then persist `alert_logs` and update `last_alerted_at` / `last_alerted_price`.
-    """
-    eligible_slots = [s for s in triggered_slots if not _is_slot_future_release(s)]
-    if not eligible_slots:
-        return False
-
-    dest_id = int(destination_meta["id"])
-    message_html = format_consolidated_destination_digest(
-        destination_meta=destination_meta,
-        triggered_slots=eligible_slots,
-        is_test=False,
-    )
-    if not message_html:
-        return False
-
-    sent_ok, status_detail = send_telegram_message(message_html)
-    if sent_ok:
-        record_alert_and_update_slots(
-            destination_id=dest_id,
-            triggered_slots=eligible_slots,
-            message_preview=message_html,
-        )
-        logger.info(
-            "Recorded %d slot alerts for destination_id=%d (%s)",
-            len(eligible_slots),
-            dest_id,
-            destination_meta.get("name"),
-        )
-        return True
-
-    logger.error(
-        "Failed to send Telegram digest for destination_id=%d: %s",
-        dest_id,
-        status_detail,
-    )
-    return False
 
 
 def send_test_digest_alert(destination_id: Optional[int] = None) -> tuple[bool, str, str]:

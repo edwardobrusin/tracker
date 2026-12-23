@@ -60,7 +60,6 @@ from src.config import (
 from src.tfs_builder import (
     FilterProfile,
     build_google_flights_url,
-    normalize_iata_codes,
     parse_iata_list,
 )
 
@@ -1050,66 +1049,6 @@ def get_date_slot(slot_id: int) -> Optional[dict[str, Any]]:
     return item
 
 
-def create_date_slot(
-    destination_id: int,
-    outbound_date: str,
-    return_date: Optional[str],
-    google_flights_url: str,
-    label: Optional[str] = None,
-    is_active: bool = True,
-) -> int:
-    """
-    Create a single date_slot under a destination, enforcing the per-destination
-    and global MAX_TOTAL_SLOTS active slot capacity limits.
-    """
-    with get_connection() as conn:
-        with conn.cursor() as cur:
-            if is_active:
-                cur.execute(
-                    "SELECT COUNT(*) AS cnt FROM date_slots WHERE destination_id = %s AND is_active = TRUE;",
-                    (destination_id,),
-                )
-                dest_cnt_row = cur.fetchone()
-                dest_cnt = int(dest_cnt_row["cnt"]) if dest_cnt_row else 0
-                if dest_cnt >= MAX_SLOTS_PER_DESTINATION:
-                    raise ValueError(
-                        f"Destination already has {MAX_SLOTS_PER_DESTINATION} active date slots (max {MAX_SLOTS_PER_DESTINATION})."
-                    )
-
-                cur.execute("SELECT COUNT(*) AS cnt FROM date_slots WHERE is_active = TRUE;")
-                total_cnt_row = cur.fetchone()
-                total_cnt = int(total_cnt_row["cnt"]) if total_cnt_row else 0
-                if total_cnt >= MAX_TOTAL_SLOTS:
-                    raise ValueError(
-                        f"Matrix capacity limit reached ({MAX_TOTAL_SLOTS} total active date slots)."
-                    )
-
-            cur.execute(
-                """
-                INSERT INTO date_slots (
-                    destination_id, label, outbound_date, return_date, google_flights_url, is_active
-                )
-                VALUES (%s, %s, %s, %s, %s, %s)
-                RETURNING id;
-                """,
-                (
-                    destination_id,
-                    label,
-                    outbound_date.strip(),
-                    return_date.strip() if return_date else None,
-                    google_flights_url.strip(),
-                    bool(is_active),
-                ),
-            )
-            slot_row = cur.fetchone()
-            if not slot_row:
-                raise RuntimeError("Failed to insert date_slot: no row returned.")
-            slot_id = int(slot_row["id"])
-        conn.commit()
-    clear_db_cache()
-    return slot_id
-
-
 def bulk_create_date_slots(
     destination_id: int,
     slots: list[dict[str, Any]],
@@ -1343,86 +1282,6 @@ def assign_destinations_to_shard(
     if shard_index < 0 or shard_index >= total_shards:
         raise ValueError(f"shard_index ({shard_index}) must be in [0, {total_shards - 1}]")
     return partition_destinations_into_shards(destinations, total_shards=total_shards)[shard_index]
-
-
-def fetch_due_date_slots(
-    max_slots: int = MAX_SLOTS_PER_RUN,
-    force_all: bool = False,
-    destination_id: Optional[int] = None,
-    slot_id: Optional[int] = None,
-    due_grace_minutes: int = DUE_GRACE_MINUTES,
-) -> list[dict[str, Any]]:
-    """
-    Sharded Anti-Ban Queue Dispatcher query:
-    Selects up to `max_slots` due `date_slots` where `is_active = TRUE` and
-    `(last_checked_at IS NULL OR last_checked_at <= NOW() - ((check_interval_minutes - due_grace_minutes) * interval '1 minute'))`,
-    ordered by `last_checked_at ASC NULLS FIRST`.
-    """
-    conditions: list[str] = []
-    params: list[Any] = []
-
-    if slot_id is not None:
-        conditions.append("ds.id = %s")
-        params.append(slot_id)
-    else:
-        conditions.append("ds.is_active = TRUE")
-        conditions.append("d.is_active = TRUE")
-        # Enforce Google Flights 330-day airline schedule release window (both outbound & return)
-        conditions.append("ds.outbound_date::date <= (CURRENT_DATE + INTERVAL '330 days')")
-        conditions.append("ds.outbound_date::date >= CURRENT_DATE")
-        conditions.append("(ds.return_date IS NULL OR ds.return_date::date <= (CURRENT_DATE + INTERVAL '330 days'))")
-        if destination_id is not None:
-            conditions.append("ds.destination_id = %s")
-            params.append(destination_id)
-        if not force_all:
-            conditions.append(
-                "(ds.last_checked_at IS NULL OR ds.last_checked_at <= NOW() - (GREATEST(0, d.check_interval_minutes - %s) * INTERVAL '1 minute'))"
-            )
-            params.append(int(due_grace_minutes))
-
-    where_sql = "WHERE " + " AND ".join(conditions)
-    params.append(int(max_slots))
-
-    query = f"""
-        SELECT
-            ds.*,
-            d.name AS destination_name,
-            d.origin AS origin,
-            d.destination AS destination_code,
-            d.trip_type AS trip_type,
-            d.currency AS currency,
-            d.gl AS gl,
-            d.gl_pool AS gl_pool,
-            d.hl AS hl,
-            d.target_price AS target_price,
-            d.check_interval_minutes AS check_interval_minutes,
-            d.filter_config AS filter_config
-        FROM date_slots ds
-        JOIN destinations d ON d.id = ds.destination_id
-        {where_sql}
-        ORDER BY ds.last_checked_at ASC NULLS FIRST, ds.id ASC
-        LIMIT %s;
-    """
-    with get_connection() as conn:
-        with conn.cursor() as cur:
-            cur.execute(cast(LiteralString, query), tuple(params))
-            rows = cur.fetchall()
-
-    results: list[dict[str, Any]] = []
-    for row in rows:
-        item = dict(row)
-        item["latest_cheapest_price"] = _to_float(item.get("latest_cheapest_price"))
-        item["latest_best_price"] = _to_float(item.get("latest_best_price"))
-        item["all_time_low_price"] = _to_float(item.get("all_time_low_price"))
-        item["last_alerted_price"] = _to_float(item.get("last_alerted_price"))
-        item["target_price"] = _to_float(item.get("target_price")) or 0.0
-        item["filter_config"] = item.get("filter_config") or {}
-        pool_list = parse_gl_pool(item.get("gl_pool") or item.get("gl"))
-        item["gl_pool"] = ",".join(pool_list)
-        item["last_winning_gl"] = str(item.get("last_winning_gl") or item.get("gl") or pool_list[0]).strip().upper()
-        item["window_info"] = get_flight_window_status(item.get("outbound_date"), item.get("return_date"))
-        results.append(item)
-    return results
 
 
 def fetch_shard_due_work_package(
@@ -2177,21 +2036,6 @@ def flush_shard_results_batch(
         }
 
     return cast(dict[str, Any], _execute_with_neon_retry("flush_shard_results_batch", _op))
-
-
-def touch_slot_checked(date_slot_id: int) -> None:
-    """
-    Update `last_checked_at = NOW()` when a slot was attempted so a single failing
-    date slot does not starve the rest of the queue on subsequent runs.
-    """
-    with get_connection() as conn:
-        with conn.cursor() as cur:
-            cur.execute(
-                "UPDATE date_slots SET last_checked_at = NOW() WHERE id = %s;",
-                (date_slot_id,),
-            )
-        conn.commit()
-    clear_db_cache()
 
 
 def get_snapshots_for_destination(

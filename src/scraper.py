@@ -39,7 +39,6 @@ except ImportError:
 from src.config import (
     BLOCKED_RESOURCE_TYPES,
     BLOCKED_TELEMETRY_DOMAINS,
-    CHEAPEST_TAB_WAIT_MS,
     DEFAULT_CURRENCY,
     DEFAULT_GL,
     DEFAULT_GL_POOL,
@@ -2109,41 +2108,6 @@ class PooledPatchrightSession:
             "cardSamples": [],
         }
 
-    def _wait_for_initial_results_settle(
-        self,
-        page: Any,
-        max_wait_s: float = 16.0,
-    ) -> Optional[float]:
-        """
-        Allow the initial full `GetShoppingResults` stream (and the pre-click `.bU1Yvc`
-        spinner) to finish before clicking 'Los más bajos', preventing premature click
-        abortions of low multi-carrier fares.
-        """
-        t0 = time.perf_counter()
-        deadline = t0 + max_wait_s
-        last_pre_hint: Optional[float] = None
-        stable_count = 0
-        while True:
-            st = self._probe_cheapest_dom_state(page)
-            hp = parse_tab_hint_price(st.get("tabHintAria", ""), st.get("tabHintText", ""))
-            if hp is not None:
-                last_pre_hint = hp
-            tab_found = bool(st.get("tabFound"))
-            spinner_active = bool(st.get("spinnerActive"))
-            elapsed = time.perf_counter() - t0
-            if not tab_found and elapsed >= 2.0:
-                break
-            if tab_found and not spinner_active:
-                stable_count += 1
-                if stable_count >= 2:
-                    break
-            else:
-                stable_count = 0
-            if time.perf_counter() >= deadline:
-                break
-            page.wait_for_timeout(400)
-        return last_pre_hint
-
     def _sort_results_by_price(
         self,
         page: Any,
@@ -2638,72 +2602,6 @@ class PooledPatchrightSession:
                     res.extraction_source = "patchright_direct_fallback"
                 return res
             raise
-
-    def scrape_slot_direct_fallback(
-        self,
-        url: str,
-        gl: Optional[str] = None,
-    ) -> Optional[SlotScrapeResult]:
-        """
-        Direct connection fallback executed on the existing Playwright instance
-        when the primary proxy context fails, times out, or returns 0 results.
-        """
-        if self._pw is None:
-            return None
-        direct_browser = None
-        direct_context = None
-        try:
-            launch_args = [
-                "--disable-blink-features=AutomationControlled",
-                "--disable-dev-shm-usage",
-                "--no-first-run",
-                "--no-default-browser-check",
-                "--disable-background-networking",
-                "--disable-sync",
-                "--mute-audio",
-                "--window-size=1920,1080",
-            ]
-            try:
-                direct_browser = self._pw.chromium.launch(
-                    channel="chrome",
-                    headless=True,
-                    args=launch_args,
-                )
-            except Exception:
-                direct_browser = self._pw.chromium.launch(
-                    headless=True,
-                    args=launch_args,
-                )
-            direct_context = direct_browser.new_context(
-                no_viewport=True,
-                locale="es-MX",
-                timezone_id="America/Mexico_City",
-            )
-            direct_context.add_cookies(GOOGLE_CONSENT_COOKIES)
-            direct_context.route("**/*", self._handle_route)
-
-            tmp_session = PooledPatchrightSession(proxy_url=None, headless=HEADLESS_MODE)
-            tmp_session._pw = self._pw
-            tmp_session._browser = direct_browser
-            tmp_session._context = direct_context
-            res = tmp_session.scrape_slot_in_browser(url, gl=gl)
-            if res:
-                res.extraction_source = "patchright_direct_fallback"
-            return res
-        except Exception as exc:
-            logger.warning("Direct browser fallback encountered error: %s", sanitize_log_text(exc))
-            return None
-        finally:
-            if direct_context is not None:
-                try:
-                    direct_context.close()
-                except Exception:
-                    pass
-            if direct_browser is not None:
-                try:
-                    direct_browser.close()
-                except Exception:
-                    pass
 
     def close(self) -> None:
         """Gracefully close browser context, browser instance, and Playwright driver."""
