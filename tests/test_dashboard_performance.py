@@ -2897,8 +2897,13 @@ def bench_37_runner_soft_budget_and_signal_flush() -> None:
             )
 
         class _FakeSession:
-            def __init__(self, proxy_url: Optional[str] = None) -> None:
+            def __init__(
+                self,
+                proxy_url: Optional[str] = None,
+                warp_proxy_url: Optional[str] = None,
+            ) -> None:
                 self.proxy_url = proxy_url
+                self._warp_proxy_url = warp_proxy_url
 
             def start(self) -> "_FakeSession":
                 return self
@@ -3090,8 +3095,13 @@ def bench_38_runner_destination_circuit_breaker() -> None:
         import src.runner as _runner_mod
 
         class _FakeSession:
-            def __init__(self, proxy_url: Optional[str] = None) -> None:
+            def __init__(
+                self,
+                proxy_url: Optional[str] = None,
+                warp_proxy_url: Optional[str] = None,
+            ) -> None:
                 self.proxy_url = proxy_url
+                self._warp_proxy_url = warp_proxy_url
 
             def start(self) -> "_FakeSession":
                 return self
@@ -3806,8 +3816,13 @@ def bench_43_phase5c_ipv6_bucket_and_warm_recovery() -> None:
             )
 
         class _FakeSession:
-            def __init__(self, proxy_url: Optional[str] = None) -> None:
+            def __init__(
+                self,
+                proxy_url: Optional[str] = None,
+                warp_proxy_url: Optional[str] = None,
+            ) -> None:
                 self.proxy_url = proxy_url
+                self._warp_proxy_url = warp_proxy_url
 
             def start(self) -> "_FakeSession":
                 return self

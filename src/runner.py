@@ -155,7 +155,7 @@ class _DiagnosticLogCollector(logging.Handler):
         lowered = msg.lower()
         if any(marker in lowered for marker in _HARD_BLOCK_MARKERS):
             self.tag_counts["hard_block"] += 1
-        if "empty_shell" in lowered:
+        if "empty_shell" in lowered or "empty_dom" in lowered:
             self.tag_counts["empty_shell"] += 1
         if "currency_mismatch" in lowered:
             self.tag_counts["currency_mismatch"] += 1
@@ -414,6 +414,9 @@ def run_sharded_dispatcher(
 
     # Strict zero-cost priority: [WARP?, Direct (None), ...interleaved Tier-3 proxies...]
     channel_chain = get_proxy_pool(verify_tunnel=True, random_offset=True)
+    configured_warp_url = config_mod._get_setting("SOCKS5_PROXY", config_mod.SOCKS5_PROXY)
+    if not configured_warp_url or redact_proxy_for_log(configured_warp_url) != "warp":
+        configured_warp_url = None
     breaker = ProxyCircuitBreaker(max_consecutive_failures=3)
     tier_telemetry: collections.Counter[tuple[str, str]] = collections.Counter()
 
@@ -574,7 +577,14 @@ def run_sharded_dispatcher(
                 active_idx, current_channel = nxt_idx, nxt_ch
                 continue
             try:
-                session = PooledPatchrightSession(proxy_url=cand_channel).start()
+                session = (
+                    PooledPatchrightSession(
+                        proxy_url=cand_channel,
+                        warp_proxy_url=configured_warp_url,
+                    ).start()
+                    if configured_warp_url
+                    else PooledPatchrightSession(proxy_url=cand_channel).start()
+                )
                 current_channel = session.proxy_url
                 break
             except Exception as browser_init_exc:
@@ -710,7 +720,14 @@ def run_sharded_dispatcher(
                         active_idx = nxt_idx
                         current_channel = nxt_ch
                         try:
-                            session = PooledPatchrightSession(proxy_url=current_channel).start()
+                            session = (
+                                PooledPatchrightSession(
+                                    proxy_url=current_channel,
+                                    warp_proxy_url=configured_warp_url,
+                                ).start()
+                                if configured_warp_url
+                                else PooledPatchrightSession(proxy_url=current_channel).start()
+                            )
                             scrape_res = scrape_date_slot_multi_gl(
                                 url=url,
                                 gl_pool=dest_gl_pool,

@@ -840,9 +840,19 @@ class PooledPatchrightSession:
     Reuses one browser process across all destinations/date_slots assigned to its shard.
     """
 
-    def __init__(self, proxy_url: Optional[str] = None, headless: bool = HEADLESS_MODE) -> None:
+    def __init__(
+        self,
+        proxy_url: Optional[str] = None,
+        headless: bool = HEADLESS_MODE,
+        warp_proxy_url: Optional[str] = None,
+    ) -> None:
         self.proxy_url = proxy_url
-        self._warp_proxy_url: Optional[str] = proxy_url if redact_proxy_for_log(proxy_url) == "warp" else None
+        if redact_proxy_for_log(proxy_url) == "warp":
+            self._warp_proxy_url: Optional[str] = proxy_url
+        elif warp_proxy_url and redact_proxy_for_log(warp_proxy_url) == "warp":
+            self._warp_proxy_url = warp_proxy_url
+        else:
+            self._warp_proxy_url = None
         self.headless = headless
         self._pw: Any = None
         self._browser: Any = None

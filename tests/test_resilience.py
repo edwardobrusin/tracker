@@ -1232,8 +1232,13 @@ def test_raw_top_offers_persistence_flag_default_disabled(monkeypatch: Any) -> N
     }
 
     class _DummySession:
-        def __init__(self, proxy_url: Optional[str] = None) -> None:
+        def __init__(
+            self,
+            proxy_url: Optional[str] = None,
+            warp_proxy_url: Optional[str] = None,
+        ) -> None:
             self.proxy_url = proxy_url
+            self._warp_proxy_url = warp_proxy_url
 
         def start(self) -> "_DummySession":
             return self
@@ -1281,6 +1286,40 @@ def test_raw_top_offers_persistence_flag_default_disabled(monkeypatch: Any) -> N
     res_enabled = _run_with_flag(True)
     assert len(res_enabled) == 1
     assert res_enabled[0]["raw_top_offers"] == [{"price": 9999}]
+
+
+def test_warp_bounce_back_enabled_when_starting_direct_with_configured_warp_url() -> None:
+    warp_url = "socks5://127.0.0.1:40000"
+    isolated = PooledPatchrightSession(proxy_url=None)
+    assert isolated.can_recover_warp_from_direct() is False
+
+    sess = PooledPatchrightSession(proxy_url=None, warp_proxy_url=warp_url)
+    assert sess.can_recover_warp_from_direct() is True
+    sess._warp_reconnect_attempts = 5
+    sess._close_browser_and_context = MagicMock()
+    sess._launch_browser_and_context = MagicMock()
+
+    with patch.object(scraper_mod, "_refresh_warp_tunnel", return_value=True):
+        assert sess.try_recover_warp_from_direct() is True
+    assert sess.proxy_url == warp_url
+    assert sess._warp_reconnect_attempts == 0
+
+
+def test_diagnostic_collector_counts_empty_dom_and_empty_shell() -> None:
+    collector = runner_mod._DiagnosticLogCollector(max_events=10)
+    test_logger = logging.getLogger("flightpulse.diag_empty_dom_test")
+    test_logger.setLevel(logging.INFO)
+    test_logger.propagate = False
+    test_logger.addHandler(collector)
+    try:
+        test_logger.warning("slot failed with empty_shell")
+        test_logger.warning("slot failed with reason=empty_dom")
+    finally:
+        test_logger.removeHandler(collector)
+
+    data = collector.to_dict()
+    assert data["tag_counts"]["empty_shell"] == 2
+
 
 
 
