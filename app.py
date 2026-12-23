@@ -1967,7 +1967,6 @@ def render_tab3_scanner_and_logs() -> None:
 
         if st.button("Iniciar Escaneo Dual-Tab Ahora", type="primary", width="stretch"):
             progress_bar = st.progress(0, text="Inicializando navegador stealth y validando ventana...")
-            status_box = st.empty()
 
             progress_lock = threading.Lock()
             progress_state = {
@@ -2014,22 +2013,53 @@ def render_tab3_scanner_and_logs() -> None:
             clear_db_cache()
             progress_bar.progress(1.0, text="Escaneo finalizado.")
             if run_summary["total_due"] == 0:
-                status_box.info(
+                scan_level = "info"
+                scan_message = (
                     "No hay fechas elegibles para escanear en este momento (todas están fuera de la ventana de 330 días o no están vencidas)."
                 )
             else:
-                status_box.success(
+                scan_level = "success"
+                scan_message = (
                     f"Corrida completada en **{run_summary['elapsed_seconds']}s** — "
                     f"Slots procesados: **{run_summary['total_due']}** | "
                     f"Exitosos: **{run_summary['scraped_ok']}** | "
                     f"Alertas enviadas: **{run_summary['alerts_sent']}**"
                 )
-            if run_summary.get("results"):
+            st.session_state["tab3_last_scan_summary"] = {
+                "run_summary": run_summary,
+                "timestamp": datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                "scope": scan_scope,
+                "level": scan_level,
+                "message": scan_message,
+            }
+            try:
+                st.rerun(scope="app")
+            except TypeError:
+                st.rerun()
+
+        last_scan = st.session_state.get("tab3_last_scan_summary")
+        if last_scan:
+            st.caption(
+                f"Último escaneo: {last_scan.get('timestamp', '')} · {last_scan.get('scope', '')}"
+            )
+            level = last_scan.get("level", "info")
+            msg = last_scan.get("message", "")
+            if level == "success":
+                st.success(msg)
+            elif level == "warning":
+                st.warning(msg)
+            else:
+                st.info(msg)
+            last_results = (last_scan.get("run_summary") or {}).get("results")
+            if last_results:
                 st.dataframe(
-                    pd.DataFrame(run_summary["results"]),
+                    pd.DataFrame(last_results),
                     width="stretch",
                     hide_index=True,
                 )
+            if st.button("Limpiar resultado del último escaneo", key="tab3_clear_last_scan"):
+                st.session_state.pop("tab3_last_scan_summary", None)
+                st.rerun()
 
     with col_tg:
         st.markdown("### Probador de Alerta Telegram (Verificado)")

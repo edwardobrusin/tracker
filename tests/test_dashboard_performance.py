@@ -399,18 +399,55 @@ def bench_8_tab2_paste_urls_decoder() -> None:
 
 
 def bench_9_tab3_scanner_scopes_and_logs() -> None:
-    """Benchmark Tab 3 data dependencies: slot picker list, alert_logs, and 20-proxy pool."""
+    """Benchmark Tab 3 data dependencies: slot picker list, alert_logs, and isolated proxy pool checks."""
     clear_db_cache()
 
     def _tab3_load() -> str:
+        import src.config as _cfg
+
         slots = list_date_slots(active_only=False)
         logs = get_recent_alert_logs(limit=40)
-        pool = get_proxy_pool(verify_tunnel=False)
-        non_direct = [p for p in pool if p is not None]
-        assert len(non_direct) == 20, f"Expected 20 proxies in pool, got {len(non_direct)}"
-        return f"slots={len(slots)}, logs={len(logs)}, proxies={len(non_direct)}"
 
-    measure("09. tab3_scopes_logs_20_proxies", _tab3_load)
+        saved_env = os.environ.get("PROXY_LIST")
+        saved_raw = _cfg.RAW_PROXY_LIST
+        try:
+            os.environ["PROXY_LIST"] = ""
+            _cfg.RAW_PROXY_LIST = ""
+            ci_pool = get_proxy_pool(verify_tunnel=False)
+            assert None in ci_pool, "Direct channel (None) must be present with empty PROXY_LIST"
+            ci_tier3 = [p for p in ci_pool if get_proxy_tier(p) == "tier3_proxy"]
+            assert ci_tier3 == [], f"Expected no Tier 3 HTTP proxies with empty PROXY_LIST, got {ci_tier3}"
+
+            synthetic = [
+                "http://acctA:secretA@10.0.0.1:8001",
+                "http://acctA:secretA@10.0.0.2:8002",
+                "http://acctB:secretB@10.0.1.1:8001",
+                "http://acctB:secretB@10.0.1.2:8002",
+            ]
+            os.environ["PROXY_LIST"] = ",".join(synthetic)
+            _cfg.RAW_PROXY_LIST = ""
+            syn_pool = get_proxy_pool(verify_tunnel=False, random_offset=False)
+            tier3 = [p for p in syn_pool if get_proxy_tier(p) == "tier3_proxy"]
+            assert len(tier3) == 4, f"Expected 4 synthetic Tier 3 proxies, got {len(tier3)}"
+            assert [get_proxy_account(p) for p in tier3] in (
+                ["acctA", "acctB", "acctA", "acctB"],
+                ["acctB", "acctA", "acctB", "acctA"],
+            )
+            for p in tier3:
+                redacted = redact_proxy_for_log(p)
+                assert "secretA" not in redacted and "secretB" not in redacted
+                assert "acctA" not in redacted and "acctB" not in redacted
+                assert "10.0." not in redacted
+        finally:
+            if saved_env is None:
+                os.environ.pop("PROXY_LIST", None)
+            else:
+                os.environ["PROXY_LIST"] = saved_env
+            _cfg.RAW_PROXY_LIST = saved_raw
+
+        return f"slots={len(slots)}, logs={len(logs)}, ci_tier3=0, synthetic_tier3=4"
+
+    measure("09. tab3_scopes_logs_isolated_proxies", _tab3_load)
 
 
 def bench_10_scraper_parser_and_db_integrity() -> None:
