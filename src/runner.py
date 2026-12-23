@@ -28,6 +28,7 @@ import json
 import logging
 import math
 import os
+from pathlib import Path
 import random
 import signal
 import sys
@@ -78,6 +79,132 @@ logger = logging.getLogger("flightpulse.runner")
 
 MAX_CONSECUTIVE_DEST_FAILURES = 3
 DEFAULT_SOFT_BUDGET_SECONDS = 2100
+
+_DIAG_INFO_TAGS: tuple[str, ...] = (
+    "[CIRCUIT_BREAKER]",
+    "[WARM_RECOVERY]",
+    "[GRACEFUL_STOP]",
+    "[WARP_REFRESH]",
+    "[WARP_BOUNCE_BACK]",
+    "[WARP_CLI]",
+    "[WARP_FAIL_DIAG]",
+    "[NEON_RETRY]",
+)
+
+_HARD_BLOCK_MARKERS: tuple[str, ...] = (
+    "hard_block",
+    "captcha_sorry",
+    "consent_wall",
+    "http_429",
+    "http_403",
+    "rpc_429",
+    "rpc_403",
+)
+
+
+class _DiagnosticLogCollector(logging.Handler):
+    def __init__(self, max_events: int = 120) -> None:
+        super().__init__(level=logging.INFO)
+        self.max_events = max(0, int(max_events))
+        self.events: list[dict[str, str]] = []
+        self.truncated_events = 0
+        self.tag_counts: dict[str, int] = {
+            "warp_cli": 0,
+            "warp_fail_diag": 0,
+            "warp_refresh": 0,
+            "warp_bounce_back": 0,
+            "hard_block": 0,
+            "empty_shell": 0,
+            "currency_mismatch": 0,
+            "circuit_breaker": 0,
+            "warm_recovery": 0,
+            "all_3_layers_failed": 0,
+            "neon_retry": 0,
+            "warnings": 0,
+            "errors": 0,
+        }
+
+    def emit(self, record: logging.LogRecord) -> None:
+        try:
+            raw_msg = record.getMessage()
+            msg = sanitize_log_text(raw_msg)
+        except Exception:
+            return
+
+        is_warning_or_above = record.levelno >= logging.WARNING
+        is_tagged_info = record.levelno == logging.INFO and any(tag in msg for tag in _DIAG_INFO_TAGS)
+        if not (is_warning_or_above or is_tagged_info):
+            return
+
+        if "[WARP_CLI]" in msg:
+            self.tag_counts["warp_cli"] += 1
+        if "[WARP_FAIL_DIAG]" in msg:
+            self.tag_counts["warp_fail_diag"] += 1
+        if "[WARP_REFRESH]" in msg:
+            self.tag_counts["warp_refresh"] += 1
+        if "[WARP_BOUNCE_BACK]" in msg:
+            self.tag_counts["warp_bounce_back"] += 1
+        if "[CIRCUIT_BREAKER]" in msg:
+            self.tag_counts["circuit_breaker"] += 1
+        if "[WARM_RECOVERY]" in msg:
+            self.tag_counts["warm_recovery"] += 1
+        if "[NEON_RETRY]" in msg:
+            self.tag_counts["neon_retry"] += 1
+
+        lowered = msg.lower()
+        if any(marker in lowered for marker in _HARD_BLOCK_MARKERS):
+            self.tag_counts["hard_block"] += 1
+        if "empty_shell" in lowered:
+            self.tag_counts["empty_shell"] += 1
+        if "currency_mismatch" in lowered:
+            self.tag_counts["currency_mismatch"] += 1
+        if "all 3 extraction layers failed" in lowered:
+            self.tag_counts["all_3_layers_failed"] += 1
+
+        if record.levelno >= logging.ERROR:
+            self.tag_counts["errors"] += 1
+        elif record.levelno == logging.WARNING:
+            self.tag_counts["warnings"] += 1
+
+        if len(self.events) < self.max_events:
+            self.events.append(
+                {
+                    "ts": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                    "level": record.levelname,
+                    "logger": record.name,
+                    "message": msg,
+                }
+            )
+        else:
+            self.truncated_events += 1
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "tag_counts": dict(self.tag_counts),
+            "truncated_events": self.truncated_events,
+            "events": list(self.events),
+        }
+
+
+def _format_failure_reason(exc_text: Optional[str], session: Any) -> str:
+    if exc_text:
+        return sanitize_log_text(exc_text)[:240]
+    last_diag = getattr(session, "_last_diag", None)
+    if isinstance(last_diag, dict):
+        try:
+            rendered = json.dumps(last_diag, ensure_ascii=False, separators=(",", ":"), default=str)
+        except Exception:
+            rendered = str(last_diag)
+        return sanitize_log_text(rendered)[:240]
+    if isinstance(last_diag, str) and last_diag.strip():
+        return sanitize_log_text(last_diag.strip())[:240]
+    return "unknown"
+
+
+def _write_diagnostics_report(path: str, payload: dict[str, Any]) -> None:
+    target = Path(path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text(json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8")
 
 __all__ = [
     "ProxyCircuitBreaker",
@@ -254,6 +381,8 @@ def run_sharded_dispatcher(
             "circuit_skipped": 0,
             "elapsed_seconds": round(time.perf_counter() - start_time, 2),
             "tier_telemetry": {},
+            "exhausted_accounts": [],
+            "stop_reason": None,
             "results": [],
         }
 
@@ -407,6 +536,7 @@ def run_sharded_dispatcher(
     prev_sigterm: Any = None
     prev_sigint: Any = None
     interrupted = False
+    captured_stop_reason: Optional[str] = None
     deferred_count = 0
     circuit_skipped = 0
     consecutive_direct_slot_failures = 0
@@ -472,6 +602,7 @@ def run_sharded_dispatcher(
                     deferred_count,
                 )
                 interrupted = True
+                captured_stop_reason = reason
                 break
 
             if session is not None and dest_idx > 0:
@@ -505,6 +636,7 @@ def run_sharded_dispatcher(
                         deferred_count,
                     )
                     interrupted = True
+                    captured_stop_reason = reason
                     stop_requested = True
                     break
 
@@ -523,6 +655,7 @@ def run_sharded_dispatcher(
 
                 scrape_res: Optional[SlotScrapeResult] = None
                 used_channel: Optional[str] = current_channel
+                slot_failure_exc: Optional[str] = None
 
                 try:
                     scrape_res = scrape_date_slot_multi_gl(
@@ -540,6 +673,7 @@ def run_sharded_dispatcher(
                 except (_GracefulShutdown, KeyboardInterrupt):
                     raise
                 except Exception as slot_exc:
+                    slot_failure_exc = sanitize_log_text(f"{type(slot_exc).__name__}: {slot_exc}")
                     if session is not None and session.proxy_url != current_channel:
                         breaker.record_failure(current_channel, "proxy_switched_to_direct")
                         current_channel = session.proxy_url
@@ -589,6 +723,7 @@ def run_sharded_dispatcher(
                         except (_GracefulShutdown, KeyboardInterrupt):
                             raise
                         except Exception as esc_exc:
+                            slot_failure_exc = sanitize_log_text(f"{type(esc_exc).__name__}: {esc_exc}")
                             breaker.record_failure(current_channel, esc_exc)
                             logger.warning(
                                 "[%s] Escalated Multi-GL scrape failed for slot id=%d: %s",
@@ -658,6 +793,7 @@ def run_sharded_dispatcher(
                         "extraction_source": "failed",
                         "network_tier": tier_key[0],
                         "network_channel": tier_key[1],
+                        "failure_reason": _format_failure_reason(slot_failure_exc, session),
                         "triggered_alert": False,
                     }
                     detailed_results.append(fail_summary)
@@ -927,8 +1063,9 @@ def run_sharded_dispatcher(
                         rec_item_summary["winning_gl"],
                         float(rec_eff_price),
                     )
-    except (_GracefulShutdown, KeyboardInterrupt):
+    except (_GracefulShutdown, KeyboardInterrupt) as interrupt_exc:
         interrupted = True
+        captured_stop_reason = stop_reason() or type(interrupt_exc).__name__
         logger.warning("Phase 2 interrupted; flushing %d buffered RAM results before exit.", len(ram_results))
     finally:
         if is_main_thread:
@@ -1065,6 +1202,7 @@ def run_sharded_dispatcher(
         "elapsed_seconds": elapsed,
         "tier_telemetry": telemetry_dict,
         "exhausted_accounts": sorted(redact_account_for_log(a) for a in breaker.exhausted_accounts),
+        "stop_reason": captured_stop_reason if interrupted else stop_reason(),
         "results": detailed_results,
     }
 
@@ -1458,6 +1596,12 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
         default=-1,
         help="0-based rescue shard index inside --slot-ids-file (default: -1 = all missing_slot_ids)",
     )
+    parser.add_argument(
+        "--diagnostics-out",
+        type=str,
+        default="",
+        help="Optional JSON output path for shard diagnostics summary",
+    )
     return parser.parse_args(argv)
 
 
@@ -1525,18 +1669,86 @@ def main(argv: Optional[list[str]] = None) -> int:
             )
             return 0
 
-    summary = run_sharded_dispatcher(
-        max_slots=args.max_slots,
-        force_all=args.force_all,
-        destination_id=args.destination_id,
-        slot_id=args.slot_id,
-        slot_ids=target_slot_ids,
-        shard_index=args.shard_index,
-        total_shards=args.total_shards,
-        dry_run=args.dry_run,
-        soft_budget_seconds=args.soft_budget_seconds,
-        batch_started_at_override=batch_started_at_override,
+    diagnostics_out = str(args.diagnostics_out or "").strip()
+    collector: Optional[_DiagnosticLogCollector] = None
+    root_fp_logger = logging.getLogger("flightpulse")
+    summary: Optional[dict[str, Any]] = None
+    unhandled_exception: Optional[str] = None
+    phase = "rescue" if args.slot_ids_file else "scan"
+    report_shard_index = (
+        args.rescue_shard_index
+        if phase == "rescue" and args.rescue_shard_index >= 0
+        else args.shard_index
     )
+    dispatch_start = time.perf_counter()
+
+    if diagnostics_out:
+        collector = _DiagnosticLogCollector()
+        root_fp_logger.addHandler(collector)
+
+    try:
+        summary = run_sharded_dispatcher(
+            max_slots=args.max_slots,
+            force_all=args.force_all,
+            destination_id=args.destination_id,
+            slot_id=args.slot_id,
+            slot_ids=target_slot_ids,
+            shard_index=args.shard_index,
+            total_shards=args.total_shards,
+            dry_run=args.dry_run,
+            soft_budget_seconds=args.soft_budget_seconds,
+            batch_started_at_override=batch_started_at_override,
+        )
+    except Exception as exc:
+        unhandled_exception = sanitize_log_text(f"{type(exc).__name__}: {exc}")
+        raise
+    finally:
+        if collector is not None:
+            root_fp_logger.removeHandler(collector)
+            collector_data = collector.to_dict()
+            elapsed_seconds = (
+                float(summary.get("elapsed_seconds", 0.0))
+                if summary is not None
+                else round(time.perf_counter() - dispatch_start, 2)
+            )
+            failed_slots = [
+                {
+                    "slot_id": item.get("slot_id"),
+                    "destination_id": item.get("destination_id"),
+                    "destination_name": item.get("destination_name"),
+                    "outbound_date": item.get("outbound_date"),
+                    "return_date": item.get("return_date"),
+                    "network_tier": item.get("network_tier"),
+                    "network_channel": item.get("network_channel"),
+                    "failure_reason": item.get("failure_reason"),
+                }
+                for item in ((summary or {}).get("results") or [])
+                if item.get("status") == "FAILED"
+            ]
+            payload: dict[str, Any] = {
+                "phase": phase,
+                "shard_index": int(report_shard_index),
+                "total_shards": int((summary or {}).get("total_shards", args.total_shards)),
+                "timestamp_utc": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                "elapsed_seconds": elapsed_seconds,
+                "total_due": int((summary or {}).get("total_due", 0)),
+                "scraped_ok": int((summary or {}).get("scraped_ok", 0)),
+                "failed": int((summary or {}).get("failed", 0)),
+                "circuit_skipped": int((summary or {}).get("circuit_skipped", 0)),
+                "deferred": int((summary or {}).get("deferred", 0)),
+                "alerts_sent": int((summary or {}).get("alerts_sent", 0)),
+                "interrupted": bool((summary or {}).get("interrupted", False)),
+                "stop_reason": (summary or {}).get("stop_reason"),
+                "unhandled_exception": unhandled_exception,
+                "tier_telemetry": dict((summary or {}).get("tier_telemetry") or {}),
+                "exhausted_accounts": list((summary or {}).get("exhausted_accounts") or []),
+                "failed_slots": failed_slots,
+                "tag_counts": collector_data["tag_counts"],
+                "truncated_events": collector_data["truncated_events"],
+                "events": collector_data["events"],
+            }
+            _write_diagnostics_report(diagnostics_out, payload)
+
     if summary["total_due"] > 0 and summary["scraped_ok"] == 0 and not summary.get("interrupted"):
         logger.error("All %d attempted date slots failed to return prices.", summary["total_due"])
         return 1

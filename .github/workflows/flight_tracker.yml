@@ -161,7 +161,16 @@ jobs:
           if [ "${{ inputs.force_all }}" = "true" ]; then
             FORCE_FLAG="--force-all"
           fi
-          xvfb-run --auto-servernum --server-args="-screen 0 1920x1080x24" python -m src.runner --shard-index ${{ matrix.shard }} --total-shards ${{ needs.plan-shards.outputs.total_shards }} --max-slots $MAX_SLOTS --soft-budget-seconds 2100 $FORCE_FLAG
+          xvfb-run --auto-servernum --server-args="-screen 0 1920x1080x24" python -m src.runner --shard-index ${{ matrix.shard }} --total-shards ${{ needs.plan-shards.outputs.total_shards }} --max-slots $MAX_SLOTS --soft-budget-seconds 2100 --diagnostics-out "diag_scan_${{ matrix.shard }}.json" $FORCE_FLAG
+
+      - name: Upload scan shard diagnostics
+        if: ${{ always() && !cancelled() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: diag-scan-${{ matrix.shard }}
+          path: diag_scan_${{ matrix.shard }}.json
+          retention-days: 1
+          if-no-files-found: ignore
 
   audit-missing:
     needs: [plan-shards, scan-flight-matrix]
@@ -209,6 +218,34 @@ jobs:
           path: missing_slots.json
           retention-days: 1
           if-no-files-found: error
+
+      - name: Download scan diagnostics
+        if: ${{ steps.audit.outputs.missing_count == '0' }}
+        uses: actions/download-artifact@v4
+        continue-on-error: true
+        with:
+          pattern: diag-scan-*
+          path: diagnostics
+          merge-multiple: true
+
+      - name: Consolidate run diagnostics
+        if: ${{ steps.audit.outputs.missing_count == '0' }}
+        run: |
+          python scripts/consolidate_diagnostics.py --diagnostics-dir diagnostics --plan-manifest plan_manifest.json --expected-scan-shards "${{ needs.plan-shards.outputs.total_shards }}" --expected-rescue-shards 0 --output-md run_diagnostics.md --step-summary "$GITHUB_STEP_SUMMARY" --run-url "${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
+
+      - name: Upload consolidated run diagnostics
+        if: ${{ steps.audit.outputs.missing_count == '0' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: run-diagnostics
+          path: run_diagnostics.md
+          retention-days: 7
+          if-no-files-found: warn
+
+      - name: Summarize rescue dispatch
+        if: ${{ steps.audit.outputs.missing_count != '0' }}
+        run: |
+          echo "Scan finished with ${{ steps.audit.outputs.missing_count }} missing slot(s); dispatching ${{ steps.audit.outputs.rescue_shards }} rescue shard(s). Final consolidated diagnostics will be generated in verify-complete." >> "$GITHUB_STEP_SUMMARY"
 
   rescue-missing:
     needs: [plan-shards, audit-missing]
@@ -302,7 +339,16 @@ jobs:
           SOCKS5_PROXY: socks5://127.0.0.1:40000
           HEADLESS_MODE: 'false'
         run: |
-          xvfb-run --auto-servernum --server-args="-screen 0 1920x1080x24" python -m src.runner --slot-ids-file missing_slots.json --rescue-shard-index ${{ matrix.rescue_shard }} --max-slots 500 --force-all --soft-budget-seconds 1200
+          xvfb-run --auto-servernum --server-args="-screen 0 1920x1080x24" python -m src.runner --slot-ids-file missing_slots.json --rescue-shard-index ${{ matrix.rescue_shard }} --max-slots 500 --force-all --soft-budget-seconds 1200 --diagnostics-out "diag_rescue_${{ matrix.rescue_shard }}.json"
+
+      - name: Upload rescue shard diagnostics
+        if: ${{ always() && !cancelled() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: diag-rescue-${{ matrix.rescue_shard }}
+          path: diag_rescue_${{ matrix.rescue_shard }}.json
+          retention-days: 1
+          if-no-files-found: ignore
 
   verify-complete:
     needs: [plan-shards, audit-missing, rescue-missing]
@@ -331,8 +377,38 @@ jobs:
           name: plan-manifest
           path: .
 
+      - name: Download Missing Slots Manifest
+        uses: actions/download-artifact@v4
+        continue-on-error: true
+        with:
+          name: missing-slots
+          path: .
+
       - name: Verify 100% Slot Completion
         env:
           DATABASE_URL: ${{ secrets.DATABASE_URL }}
         run: |
-          python -m src.runner --audit-missing --plan-manifest plan_manifest.json --fail-if-missing
+          python -m src.runner --audit-missing --plan-manifest plan_manifest.json --missing-out final_missing.json --fail-if-missing
+
+      - name: Download all shard diagnostics
+        if: ${{ always() && !cancelled() }}
+        uses: actions/download-artifact@v4
+        continue-on-error: true
+        with:
+          pattern: diag-*
+          path: diagnostics
+          merge-multiple: true
+
+      - name: Consolidate final run diagnostics
+        if: ${{ always() && !cancelled() }}
+        run: |
+          python scripts/consolidate_diagnostics.py --diagnostics-dir diagnostics --plan-manifest plan_manifest.json --missing-after-scan missing_slots.json --missing-after-rescue final_missing.json --expected-scan-shards "${{ needs.plan-shards.outputs.total_shards }}" --expected-rescue-shards "${{ needs.audit-missing.outputs.rescue_shards }}" --output-md run_diagnostics.md --step-summary "$GITHUB_STEP_SUMMARY" --run-url "${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
+
+      - name: Upload consolidated run diagnostics
+        if: ${{ always() && !cancelled() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: run-diagnostics
+          path: run_diagnostics.md
+          retention-days: 7
+          if-no-files-found: warn

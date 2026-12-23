@@ -651,3 +651,323 @@ def test_fetch_missing_slot_ids_since_applies_clock_skew_margin() -> None:
     assert captured["params"][0] == [10, 11]
     assert captured["params"][1] == datetime.datetime(2026, 12, 21, 11, 59, 0, tzinfo=datetime.timezone.utc)
 
+
+def test_diagnostic_log_collector_sanitizes_counts_and_truncates() -> None:
+    collector = runner_mod._DiagnosticLogCollector(max_events=3)
+    test_logger = logging.getLogger("flightpulse.diag_test")
+    test_logger.setLevel(logging.INFO)
+    test_logger.propagate = False
+    test_logger.addHandler(collector)
+    try:
+        test_logger.info("routine info message ignored")
+        test_logger.warning("proxy failed via http://user:secret@1.2.3.4:8080 hard_block")
+        test_logger.warning("empty_shell detected on page")
+        test_logger.error("[WARP_CLI] warp restart failed")
+        test_logger.info("[CIRCUIT_BREAKER] tripped after 3 failures")
+    finally:
+        test_logger.removeHandler(collector)
+
+    data = collector.to_dict()
+    assert len(data["events"]) == 3
+    assert data["truncated_events"] == 1
+    assert all("secret" not in evt["message"] for evt in data["events"])
+    assert all("user:secret" not in evt["message"] for evt in data["events"])
+    assert data["tag_counts"]["hard_block"] == 1
+    assert data["tag_counts"]["empty_shell"] == 1
+    assert data["tag_counts"]["warp_cli"] == 1
+    assert data["tag_counts"]["circuit_breaker"] == 1
+    assert data["tag_counts"]["warnings"] == 2
+    assert data["tag_counts"]["errors"] == 1
+
+
+def test_runner_writes_diagnostics_json_with_failure_reason(tmp_path: Path) -> None:
+    fake_sess = MagicMock()
+    fake_sess._last_diag = {"reason": "hard_block", "proxy": "http://user:secret@1.2.3.4:8080"}
+    assert "secret" not in runner_mod._format_failure_reason(None, fake_sess)
+    assert "hard_block" in runner_mod._format_failure_reason(None, fake_sess)
+    assert "secret" not in runner_mod._format_failure_reason(
+        "RuntimeError: http://user:secret@1.2.3.4:8080",
+        fake_sess,
+    )
+
+    direct_path = tmp_path / "direct_diag.json"
+    runner_mod._write_diagnostics_report(str(direct_path), {"phase": "scan", "ok": True})
+    assert json.loads(direct_path.read_text(encoding="utf-8")) == {"phase": "scan", "ok": True}
+
+    diag_ok_path = tmp_path / "diag_scan_2.json"
+    fake_summary = {
+        "total_shards": 4,
+        "elapsed_seconds": 12.5,
+        "total_due": 2,
+        "scraped_ok": 1,
+        "failed": 1,
+        "circuit_skipped": 0,
+        "deferred": 0,
+        "alerts_sent": 0,
+        "interrupted": False,
+        "stop_reason": None,
+        "tier_telemetry": {"warp": 1},
+        "exhausted_accounts": ["acct-1"],
+        "results": [
+            {
+                "slot_id": 101,
+                "destination_id": 1,
+                "destination_name": "Dest1",
+                "status": "OK",
+            },
+            {
+                "slot_id": 102,
+                "destination_id": 1,
+                "destination_name": "Dest1",
+                "outbound_date": "2027-06-01",
+                "return_date": "2027-06-15",
+                "network_tier": "direct",
+                "network_channel": "direct_failed",
+                "failure_reason": runner_mod._format_failure_reason(None, fake_sess),
+                "status": "FAILED",
+            },
+        ],
+    }
+
+    def _dispatch_with_log(**kwargs: Any) -> dict[str, Any]:
+        logging.getLogger("flightpulse.runner").warning(
+            "slot 102 failed via http://user:secret@1.2.3.4:8080 empty_shell"
+        )
+        return fake_summary
+
+    with patch.object(runner_mod, "run_sharded_dispatcher", side_effect=_dispatch_with_log):
+        rc = main(
+            [
+                "--shard-index",
+                "2",
+                "--total-shards",
+                "4",
+                "--diagnostics-out",
+                str(diag_ok_path),
+            ]
+        )
+
+    assert rc == 0
+    payload = json.loads(diag_ok_path.read_text(encoding="utf-8"))
+    assert payload["phase"] == "scan"
+    assert payload["shard_index"] == 2
+    assert payload["exhausted_accounts"] == ["acct-1"]
+    assert payload["tag_counts"]["empty_shell"] == 1
+    assert len(payload["failed_slots"]) == 1
+    assert "hard_block" in payload["failed_slots"][0]["failure_reason"]
+    assert "secret" not in diag_ok_path.read_text(encoding="utf-8")
+
+    diag_err_path = tmp_path / "diag_scan_3.json"
+    raised = False
+    with patch.object(
+        runner_mod,
+        "run_sharded_dispatcher",
+        side_effect=RuntimeError("boom http://user:secret@1.2.3.4:8080"),
+    ):
+        try:
+            main(
+                [
+                    "--shard-index",
+                    "3",
+                    "--total-shards",
+                    "4",
+                    "--diagnostics-out",
+                    str(diag_err_path),
+                ]
+            )
+        except RuntimeError:
+            raised = True
+
+    assert raised is True
+    err_raw = diag_err_path.read_text(encoding="utf-8")
+    assert "secret" not in err_raw
+    err_payload = json.loads(err_raw)
+    assert err_payload["unhandled_exception"] is not None
+    assert "RuntimeError: boom" in err_payload["unhandled_exception"]
+
+
+def test_consolidate_diagnostics_statuses_and_missing_shards(tmp_path: Path) -> None:
+    from scripts.consolidate_diagnostics import consolidate_diagnostics, write_diagnostics_markdown
+
+    manifest_path = tmp_path / "plan_manifest.json"
+    manifest_path.write_text(
+        json.dumps(
+            {
+                "plan_started_at": "2026-12-23T12:00:00+00:00",
+                "planned_slot_ids": [1, 2],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    def _base_report(phase: str, shard_index: int, **overrides: Any) -> dict[str, Any]:
+        report: dict[str, Any] = {
+            "phase": phase,
+            "shard_index": shard_index,
+            "elapsed_seconds": 10.0,
+            "total_due": 1,
+            "scraped_ok": 1,
+            "failed": 0,
+            "circuit_skipped": 0,
+            "deferred": 0,
+            "interrupted": False,
+            "stop_reason": None,
+            "unhandled_exception": None,
+            "tier_telemetry": {"warp": 1},
+            "failed_slots": [],
+            "tag_counts": {"warnings": 0, "errors": 0},
+            "events": [],
+        }
+        report.update(overrides)
+        return report
+
+    clean_dir = tmp_path / "clean"
+    clean_dir.mkdir()
+    (clean_dir / "diag_scan_0.json").write_text(json.dumps(_base_report("scan", 0)), encoding="utf-8")
+    res_clean = consolidate_diagnostics(
+        diagnostics_dir=str(clean_dir),
+        plan_manifest=str(manifest_path),
+        expected_scan_shards=1,
+        expected_rescue_shards=0,
+    )
+    assert res_clean["status"] == "GREEN_CLEAN"
+    assert res_clean["missing_shards"] == []
+    assert res_clean["corrupt_files"] == []
+
+    warn_dir = tmp_path / "warn"
+    warn_dir.mkdir()
+    dup_event = {"level": "WARNING", "message": "repeated timeout"}
+    (warn_dir / "diag_scan_0.json").write_text(
+        json.dumps(
+            _base_report(
+                "scan",
+                0,
+                tag_counts={"warnings": 2, "errors": 0},
+                events=[dup_event, dup_event],
+            )
+        ),
+        encoding="utf-8",
+    )
+    (warn_dir / "diag_scan_2.json").write_text("{not-json", encoding="utf-8")
+    res_warn = consolidate_diagnostics(
+        diagnostics_dir=str(warn_dir),
+        plan_manifest=str(manifest_path),
+        expected_scan_shards=2,
+        expected_rescue_shards=0,
+    )
+    assert res_warn["status"] == "GREEN_WITH_WARNINGS"
+    assert res_warn["missing_shards"] == ["scan:1"]
+    assert len(res_warn["corrupt_files"]) == 1
+    assert "(x2, S0)" in res_warn["markdown"]
+
+    rescue_dir = tmp_path / "rescue"
+    rescue_dir.mkdir()
+    (rescue_dir / "diag_scan_0.json").write_text(json.dumps(_base_report("scan", 0)), encoding="utf-8")
+    (rescue_dir / "diag_rescue_0.json").write_text(json.dumps(_base_report("rescue", 0)), encoding="utf-8")
+    missing_scan_path = tmp_path / "missing_scan.json"
+    missing_scan_path.write_text(json.dumps({"missing_slot_ids": [2]}), encoding="utf-8")
+    missing_rescue_empty_path = tmp_path / "missing_rescue_empty.json"
+    missing_rescue_empty_path.write_text(json.dumps({"missing_slot_ids": []}), encoding="utf-8")
+    res_rescue = consolidate_diagnostics(
+        diagnostics_dir=str(rescue_dir),
+        plan_manifest=str(manifest_path),
+        missing_after_scan=str(missing_scan_path),
+        missing_after_rescue=str(missing_rescue_empty_path),
+        expected_scan_shards=1,
+        expected_rescue_shards=1,
+    )
+    assert res_rescue["status"] == "GREEN_WITH_RESCUE"
+    assert res_rescue["final_missing_count"] == 0
+
+    missing_rescue_red_path = tmp_path / "missing_rescue_red.json"
+    missing_rescue_red_path.write_text(json.dumps({"missing_slot_ids": [2]}), encoding="utf-8")
+    res_red = consolidate_diagnostics(
+        diagnostics_dir=str(rescue_dir),
+        plan_manifest=str(manifest_path),
+        missing_after_scan=str(missing_scan_path),
+        missing_after_rescue=str(missing_rescue_red_path),
+        expected_scan_shards=1,
+        expected_rescue_shards=1,
+    )
+    assert res_red["status"] == "RED_INCOMPLETE"
+    assert res_red["final_missing_count"] == 1
+
+    out_md = tmp_path / "out.md"
+    summary_file = tmp_path / "summary.md"
+    write_diagnostics_markdown(res_red["markdown"], output_md=str(out_md), step_summary=str(summary_file))
+    assert out_md.read_text(encoding="utf-8") == res_red["markdown"]
+    assert "RED_INCOMPLETE" in summary_file.read_text(encoding="utf-8")
+
+
+def test_workflow_diagnostics_artifact_contract() -> None:
+    wf_path = ROOT_DIR / ".github" / "workflows" / "flight_tracker.yml"
+    raw_text = wf_path.read_text(encoding="utf-8")
+
+    try:
+        import yaml
+    except ImportError:
+        yaml = None
+
+    assert "--diagnostics-out" in raw_text
+    assert "diag-scan-" in raw_text
+    assert "diag-rescue-" in raw_text
+    assert "pattern: diag-scan-*" in raw_text
+    assert "pattern: diag-*" in raw_text
+    assert "--missing-out final_missing.json" in raw_text
+    assert "--fail-if-missing" in raw_text
+    assert "$GITHUB_STEP_SUMMARY" in raw_text
+
+    if yaml is not None:
+        wf = yaml.safe_load(raw_text)
+        jobs = wf["jobs"]
+        scan_steps = jobs["scan-flight-matrix"]["steps"]
+        rescue_steps = jobs["rescue-missing"]["steps"]
+        audit_steps = jobs["audit-missing"]["steps"]
+        verify_steps = jobs["verify-complete"]["steps"]
+
+        assert any(
+            "--diagnostics-out" in str(s.get("run", "")) and "matrix.shard" in str(s.get("run", ""))
+            for s in scan_steps
+        )
+        assert any(
+            s.get("uses") == "actions/upload-artifact@v4"
+            and "diag-scan-${{ matrix.shard }}" == (s.get("with") or {}).get("name")
+            for s in scan_steps
+        )
+
+        assert any(
+            "--diagnostics-out" in str(s.get("run", "")) and "matrix.rescue_shard" in str(s.get("run", ""))
+            for s in rescue_steps
+        )
+        assert any(
+            s.get("uses") == "actions/upload-artifact@v4"
+            and "diag-rescue-${{ matrix.rescue_shard }}" == (s.get("with") or {}).get("name")
+            for s in rescue_steps
+        )
+
+        audit_uploads = [
+            s for s in audit_steps if (s.get("with") or {}).get("name") == "run-diagnostics"
+        ]
+        assert len(audit_uploads) == 1
+        assert "steps.audit.outputs.missing_count == '0'" in str(audit_uploads[0].get("if", ""))
+
+        audit_nonzero_summary = [
+            s
+            for s in audit_steps
+            if "missing_count != '0'" in str(s.get("if", ""))
+            and "$GITHUB_STEP_SUMMARY" in str(s.get("run", ""))
+        ]
+        assert len(audit_nonzero_summary) == 1
+
+        assert jobs["verify-complete"]["needs"] == ["plan-shards", "audit-missing", "rescue-missing"]
+        verify_uploads = [
+            s for s in verify_steps if (s.get("with") or {}).get("name") == "run-diagnostics"
+        ]
+        assert len(verify_uploads) == 1
+        assert "always() && !cancelled()" in str(verify_uploads[0].get("if", ""))
+        assert any(
+            "--missing-out final_missing.json" in str(s.get("run", ""))
+            and "--fail-if-missing" in str(s.get("run", ""))
+            for s in verify_steps
+        )
+
