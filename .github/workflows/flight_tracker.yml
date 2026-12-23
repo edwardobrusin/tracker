@@ -42,11 +42,11 @@ jobs:
         with:
           python-version: '3.12'
           cache: 'pip'
+          cache-dependency-path: requirements-lite.txt
 
       - name: Install Python Dependencies
         run: |
-          python -m pip install --upgrade pip
-          pip install -r requirements.txt
+          python -m pip install --disable-pip-version-check -r requirements-lite.txt
 
       - name: Compute Dynamic Shard Plan
         id: plan
@@ -191,11 +191,11 @@ jobs:
         with:
           python-version: '3.12'
           cache: 'pip'
+          cache-dependency-path: requirements-lite.txt
 
       - name: Install Python Dependencies
         run: |
-          python -m pip install --upgrade pip
-          pip install -r requirements.txt
+          python -m pip install --disable-pip-version-check -r requirements-lite.txt
 
       - name: Download Plan Manifest
         uses: actions/download-artifact@v4
@@ -365,11 +365,11 @@ jobs:
         with:
           python-version: '3.12'
           cache: 'pip'
+          cache-dependency-path: requirements-lite.txt
 
       - name: Install Python Dependencies
         run: |
-          python -m pip install --upgrade pip
-          pip install -r requirements.txt
+          python -m pip install --disable-pip-version-check -r requirements-lite.txt
 
       - name: Download Plan Manifest
         uses: actions/download-artifact@v4

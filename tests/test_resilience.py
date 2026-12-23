@@ -971,3 +971,94 @@ def test_workflow_diagnostics_artifact_contract() -> None:
             for s in verify_steps
         )
 
+
+def test_workflow_lightweight_jobs_use_requirements_lite() -> None:
+    req_lite_path = ROOT_DIR / "requirements-lite.txt"
+    assert req_lite_path.is_file()
+    req_lite_text = req_lite_path.read_text(encoding="utf-8")
+    assert "psycopg[binary]" in req_lite_text
+    for forbidden in (
+        "patchright",
+        "streamlit",
+        "plotly",
+        "pandas",
+        "curl_cffi",
+        "fast-flights",
+        "pydantic",
+    ):
+        assert forbidden not in req_lite_text
+
+    wf_path = ROOT_DIR / ".github" / "workflows" / "flight_tracker.yml"
+    raw_text = wf_path.read_text(encoding="utf-8")
+    lite_jobs = ("plan-shards", "audit-missing", "verify-complete")
+    heavy_jobs = ("scan-flight-matrix", "rescue-missing")
+
+    try:
+        import yaml
+    except ImportError:
+        yaml = None
+
+    if yaml is not None:
+        wf = yaml.safe_load(raw_text)
+        jobs = wf["jobs"]
+        for job_name in lite_jobs:
+            steps = jobs[job_name]["steps"]
+            setup_steps = [
+                s for s in steps if s.get("uses") == "actions/setup-python@v5"
+            ]
+            assert len(setup_steps) == 1
+            assert (setup_steps[0].get("with") or {}).get("cache-dependency-path") == "requirements-lite.txt"
+            install_runs = [
+                str(s.get("run", "")) for s in steps if "pip install" in str(s.get("run", ""))
+            ]
+            assert len(install_runs) == 1
+            assert "requirements-lite.txt" in install_runs[0]
+            assert "requirements.txt" not in install_runs[0]
+            assert "--upgrade pip" not in install_runs[0]
+            job_blob = yaml.safe_dump(jobs[job_name])
+            assert "requirements.txt" not in job_blob
+            assert "--upgrade pip" not in job_blob
+
+        for job_name in heavy_jobs:
+            steps = jobs[job_name]["steps"]
+            install_runs = [
+                str(s.get("run", "")) for s in steps if "pip install" in str(s.get("run", ""))
+            ]
+            assert len(install_runs) == 1
+            assert "requirements.txt" in install_runs[0]
+            assert "requirements-lite.txt" not in install_runs[0]
+    else:
+        lines = raw_text.splitlines()
+        job_blocks: dict[str, str] = {}
+        current_job: Optional[str] = None
+        buffer: list[str] = []
+        in_jobs = False
+        for line in lines:
+            if line == "jobs:":
+                in_jobs = True
+                continue
+            if not in_jobs:
+                continue
+            if line.startswith("  ") and not line.startswith("   ") and line.rstrip().endswith(":"):
+                if current_job is not None:
+                    job_blocks[current_job] = "\n".join(buffer)
+                current_job = line.strip()[:-1]
+                buffer = []
+            elif current_job is not None:
+                buffer.append(line)
+        if current_job is not None:
+            job_blocks[current_job] = "\n".join(buffer)
+
+        for job_name in lite_jobs:
+            block = job_blocks[job_name]
+            assert "cache-dependency-path: requirements-lite.txt" in block
+            assert "pip install" in block and "requirements-lite.txt" in block
+            assert "requirements.txt" not in block
+            assert "--upgrade pip" not in block
+
+        for job_name in heavy_jobs:
+            block = job_blocks[job_name]
+            assert "requirements.txt" in block
+            assert "requirements-lite.txt" not in block
+
+
