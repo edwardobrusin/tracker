@@ -122,6 +122,7 @@ RAW_PROXY_LIST: str = _get_setting("PROXY_LIST", "")
 
 # Browser & Stealth Settings
 HEADLESS_MODE: bool = _get_setting("HEADLESS_MODE", "true").lower() in ("true", "1", "yes")
+STORE_RAW_TOP_OFFERS: bool = _get_setting("STORE_RAW_TOP_OFFERS", "false").strip().lower() in {"1", "true", "yes", "on"}
 NAVIGATION_TIMEOUT_MS: int = int(_get_setting("NAVIGATION_TIMEOUT_MS", "35000"))
 CHEAPEST_TAB_WAIT_MS: int = int(_get_setting("CHEAPEST_TAB_WAIT_MS", "1500"))
 

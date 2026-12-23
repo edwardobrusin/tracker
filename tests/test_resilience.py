@@ -1199,3 +1199,88 @@ def test_workflow_lightweight_jobs_use_requirements_lite() -> None:
             assert "requirements-lite.txt" not in block
 
 
+def test_raw_top_offers_persistence_flag_default_disabled(monkeypatch: Any) -> None:
+    import importlib
+    import src.config as config_mod
+
+    monkeypatch.delenv("STORE_RAW_TOP_OFFERS", raising=False)
+    reloaded = importlib.reload(config_mod)
+    assert reloaded.STORE_RAW_TOP_OFFERS is False
+
+    sample_offers = [{"price": 9999}]
+    pkg = {
+        "batch_started_at": datetime.datetime(2026, 4, 15, 12, 0, tzinfo=datetime.timezone.utc),
+        "total_active_destinations": 1,
+        "assigned_destinations": [
+            {"id": 1, "name": "Dest1", "origin": "MEX", "destination": "MAD", "gl": "MX", "gl_pool": "MX"}
+        ],
+        "due_slots": [
+            {
+                "id": 301,
+                "destination_id": 1,
+                "destination_name": "Dest1",
+                "origin": "MEX",
+                "destination": "MAD",
+                "gl": "MX",
+                "gl_pool": "MX",
+                "label": "D1-1",
+                "outbound_date": "2026-10-01",
+                "return_date": "2026-10-10",
+                "google_flights_url": "https://www.google.com/travel/flights?q=d1_1",
+            }
+        ],
+    }
+
+    class _DummySession:
+        def __init__(self, proxy_url: Optional[str] = None) -> None:
+            self.proxy_url = proxy_url
+
+        def start(self) -> "_DummySession":
+            return self
+
+        def reset_for_new_destination(self) -> None:
+            return None
+
+        def close(self) -> None:
+            return None
+
+    def _run_with_flag(flag_value: bool) -> list[dict[str, Any]]:
+        captured: list[dict[str, Any]] = []
+        offer = _make_offer(9999.0, "MX")
+        offer.raw_top_offers = list(sample_offers)
+
+        def _fake_flush(*, ram_results: Any, batch_started_at: Any, failed_slot_ids: Any = None) -> dict[str, Any]:
+            captured.extend(ram_results)
+            return {
+                "snapshots_inserted": len(ram_results),
+                "slots_updated": len(ram_results),
+                "failed_touched": len(failed_slot_ids or []),
+                "skipped_stale": 0,
+                "stale_slot_ids": [],
+            }
+
+        with (
+            patch.object(config_mod, "STORE_RAW_TOP_OFFERS", flag_value),
+            patch.object(runner_mod, "init_db"),
+            patch.object(runner_mod, "close_db_connection"),
+            patch.object(runner_mod, "fetch_shard_due_work_package", return_value=pkg),
+            patch.object(runner_mod, "get_proxy_pool", return_value=[None]),
+            patch.object(runner_mod, "PooledPatchrightSession", _DummySession),
+            patch.object(runner_mod, "scrape_date_slot_multi_gl", return_value=offer),
+            patch.object(runner_mod, "flush_shard_results_batch", side_effect=_fake_flush),
+            patch.object(runner_mod, "evaluate_slot_alert_triggers", return_value=None),
+            patch.object(runner_mod.time, "sleep"),
+        ):
+            run_sharded_dispatcher(max_slots=10, force_all=True, soft_budget_seconds=600)
+        return captured
+
+    res_disabled = _run_with_flag(False)
+    assert len(res_disabled) == 1
+    assert res_disabled[0]["raw_top_offers"] == []
+
+    res_enabled = _run_with_flag(True)
+    assert len(res_enabled) == 1
+    assert res_enabled[0]["raw_top_offers"] == [{"price": 9999}]
+
+
+

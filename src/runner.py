@@ -42,6 +42,7 @@ from src.alerts import (
     format_consolidated_destination_digest,
     send_telegram_message,
 )
+import src.config as config_mod
 from src.config import (
     DEFAULT_GL,
     DEFAULT_GL_POOL,
@@ -481,7 +482,7 @@ def run_sharded_dispatcher(
                 "is_self_transfer": scrape_res.is_self_transfer,
                 "winning_gl": winning_gl,
                 "extraction_source": scrape_res.extraction_source,
-                "raw_top_offers": scrape_res.raw_top_offers,
+                "raw_top_offers": list(scrape_res.raw_top_offers) if config_mod.STORE_RAW_TOP_OFFERS else [],
                 "scrape_dict": res_dict,
             }
         )
