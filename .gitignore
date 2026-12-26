@@ -32,3 +32,6 @@ desktop.ini
 *.log
 scratch/
 tmp/
+
+#Graphify
+/graphify-out
