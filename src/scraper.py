@@ -783,7 +783,7 @@ def _refresh_warp_tunnel(timeout_s: float = 15.0) -> bool:
     if not _cycle_warp_cli():
         return False
 
-    retried_same_ip = False
+    same_bucket_retries = 0
     while time.monotonic() < deadline:
         if has_curl:
             warp_on, new_ip = _probe_warp_trace(timeout_s=4.0)
@@ -796,10 +796,10 @@ def _refresh_warp_tunnel(timeout_s: float = 15.0) -> bool:
                 ) or (old_ip is not None and new_ip == old_ip)
                 if (
                     same_bucket
-                    and not retried_same_ip
+                    and same_bucket_retries < 2
                     and (time.monotonic() + 4.0) < deadline
                 ):
-                    retried_same_ip = True
+                    same_bucket_retries += 1
                     if not _cycle_warp_cli():
                         return False
                     continue
@@ -982,7 +982,33 @@ class PooledPatchrightSession:
         self._context = None
         self._browser = None
 
-    def _try_refresh_warp_in_place(self) -> bool:
+    def _snapshot_google_cookies(self) -> list[dict[str, Any]]:
+        if self._context is None:
+            return []
+        try:
+            all_cookies = self._context.cookies() or []
+            return [
+                c
+                for c in all_cookies
+                if isinstance(c, dict)
+                and (
+                    str(c.get("domain") or "").lower() == "google.com"
+                    or str(c.get("domain") or "").lower().endswith(".google.com")
+                )
+            ]
+        except Exception:
+            return []
+
+    def _restore_google_cookies(self, cookies: list[dict[str, Any]]) -> None:
+        if not cookies or self._context is None:
+            return
+        try:
+            self._context.add_cookies(cookies)
+            self._context.add_cookies(GOOGLE_CONSENT_COOKIES)
+        except Exception:
+            pass
+
+    def _try_refresh_warp_in_place(self, preserve_cookies: bool = True) -> bool:
         """
         Refresh the local WARP tunnel and relaunch the browser on `warp` if within
         per-session reconnect limits and cooldown.
@@ -1003,8 +1029,11 @@ class PooledPatchrightSession:
         if not _refresh_warp_tunnel(timeout_s=15.0):
             return False
 
+        saved_cookies = self._snapshot_google_cookies() if preserve_cookies else []
         self._close_browser_and_context()
         self._launch_browser_and_context()
+        if preserve_cookies:
+            self._restore_google_cookies(saved_cookies)
         return True
 
     def can_recover_warp_from_direct(self) -> bool:
@@ -1015,7 +1044,11 @@ class PooledPatchrightSession:
             and self._warp_bounce_back_attempts < self._max_warp_bounce_backs
         )
 
-    def try_recover_warp_from_direct(self, timeout_s: float = 20.0) -> bool:
+    def try_recover_warp_from_direct(
+        self,
+        timeout_s: float = 15.0,
+        preserve_cookies: bool = True,
+    ) -> bool:
         """Attempt to restore the WARP tunnel after falling back to direct, ignoring normal cooldown."""
         if not self.can_recover_warp_from_direct():
             return False
@@ -1025,6 +1058,7 @@ class PooledPatchrightSession:
         if not _refresh_warp_tunnel(timeout_s=timeout_s):
             return False
 
+        saved_cookies = self._snapshot_google_cookies() if preserve_cookies else []
         prev_proxy = self.proxy_url
         self.proxy_url = self._warp_proxy_url
         try:
@@ -1039,6 +1073,8 @@ class PooledPatchrightSession:
             )
             return False
 
+        if preserve_cookies:
+            self._restore_google_cookies(saved_cookies)
         self._warp_reconnect_attempts = 0
         logger.warning(
             "[WARP_BOUNCE_BACK] Restored WARP tunnel after direct failures (attempt=%d/%d)",
@@ -1053,25 +1089,12 @@ class PooledPatchrightSession:
             "Proxy %s failed or was blocked; switching pooled browser session in-place to direct connection.",
             redact_proxy_for_log(self.proxy_url),
         )
-        saved_google_cookies: list[dict[str, Any]] = []
-        if preserve_cookies and self._context is not None:
-            try:
-                all_cookies = self._context.cookies() or []
-                saved_google_cookies = [
-                    c for c in all_cookies
-                    if isinstance(c, dict) and "google.com" in str(c.get("domain") or "").lower()
-                ]
-            except Exception:
-                saved_google_cookies = []
+        saved_google_cookies = self._snapshot_google_cookies() if preserve_cookies else []
         self._close_browser_and_context()
         self.proxy_url = None
         self._launch_browser_and_context()
-        if preserve_cookies and saved_google_cookies and self._context is not None:
-            try:
-                self._context.add_cookies(saved_google_cookies)
-                self._context.add_cookies(GOOGLE_CONSENT_COOKIES)
-            except Exception:
-                pass
+        if preserve_cookies:
+            self._restore_google_cookies(saved_google_cookies)
 
     def start(self) -> "PooledPatchrightSession":
         """Start Patchright and create a stealth browser context with route blocking."""
@@ -3057,7 +3080,9 @@ def scrape_date_slot(
                 )
                 warp_attempt2_ran = False
                 try:
-                    if session_to_use._try_refresh_warp_in_place():
+                    last_reason = warp_diag1.get("reason") or ""
+                    preserve_cookies = last_reason not in HARD_BLOCK_REASONS
+                    if session_to_use._try_refresh_warp_in_place(preserve_cookies=preserve_cookies):
                         logger.warning(
                             "%sWARP yielded no offers or errored; refreshed WARP tunnel and retrying on warp.",
                             slot_tag,

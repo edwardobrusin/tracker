@@ -42,6 +42,7 @@ else:
             def __init__(self, val: Any) -> None:
                 self.val = val
 
+import src.config as _cfg
 from src.config import (
     DATABASE_URL,
     DEFAULT_CHECK_INTERVAL_MINUTES,
@@ -1326,6 +1327,7 @@ def fetch_shard_due_work_package(
             }
 
     def _op() -> dict[str, Any]:
+        adv_days = int(_cfg.GOOGLE_FLIGHTS_MAX_ADVANCE_DAYS)
         with get_connection() as conn:
             with conn.cursor() as cur:
                 if slot_id is not None:
@@ -1336,15 +1338,15 @@ def fetch_shard_due_work_package(
                             COUNT(ds.id) FILTER (
                                 WHERE ds.is_active = TRUE
                                   AND ds.outbound_date::date >= CURRENT_DATE
-                                  AND ds.outbound_date::date <= (CURRENT_DATE + INTERVAL '330 days')
-                                  AND (ds.return_date IS NULL OR ds.return_date::date <= (CURRENT_DATE + INTERVAL '330 days'))
+                                  AND ds.outbound_date::date <= (CURRENT_DATE + (%s * INTERVAL '1 day'))
+                                  AND (ds.return_date IS NULL OR ds.return_date::date <= (CURRENT_DATE + (%s * INTERVAL '1 day')))
                             ) AS active_slot_count
                         FROM destinations d
                         JOIN date_slots ds ON ds.destination_id = d.id
                         WHERE ds.id = %s
                         GROUP BY d.id;
                         """,
-                        (slot_id,),
+                        (adv_days, adv_days, slot_id),
                     )
                     all_dest_rows = [dict(r) for r in cur.fetchall()]
                 elif clean_slot_ids is not None:
@@ -1355,8 +1357,8 @@ def fetch_shard_due_work_package(
                             COUNT(ds.id) FILTER (
                                 WHERE ds.is_active = TRUE
                                   AND ds.outbound_date::date >= CURRENT_DATE
-                                  AND ds.outbound_date::date <= (CURRENT_DATE + INTERVAL '330 days')
-                                  AND (ds.return_date IS NULL OR ds.return_date::date <= (CURRENT_DATE + INTERVAL '330 days'))
+                                  AND ds.outbound_date::date <= (CURRENT_DATE + (%s * INTERVAL '1 day'))
+                                  AND (ds.return_date IS NULL OR ds.return_date::date <= (CURRENT_DATE + (%s * INTERVAL '1 day')))
                             ) AS active_slot_count
                         FROM destinations d
                         JOIN date_slots ds ON ds.destination_id = d.id
@@ -1366,7 +1368,7 @@ def fetch_shard_due_work_package(
                         GROUP BY d.id
                         ORDER BY d.id ASC;
                         """,
-                        (clean_slot_ids,),
+                        (adv_days, adv_days, clean_slot_ids),
                     )
                     all_dest_rows = [dict(r) for r in cur.fetchall()]
                 elif destination_id is not None:
@@ -1377,15 +1379,15 @@ def fetch_shard_due_work_package(
                             COUNT(ds.id) FILTER (
                                 WHERE ds.is_active = TRUE
                                   AND ds.outbound_date::date >= CURRENT_DATE
-                                  AND ds.outbound_date::date <= (CURRENT_DATE + INTERVAL '330 days')
-                                  AND (ds.return_date IS NULL OR ds.return_date::date <= (CURRENT_DATE + INTERVAL '330 days'))
+                                  AND ds.outbound_date::date <= (CURRENT_DATE + (%s * INTERVAL '1 day'))
+                                  AND (ds.return_date IS NULL OR ds.return_date::date <= (CURRENT_DATE + (%s * INTERVAL '1 day')))
                             ) AS active_slot_count
                         FROM destinations d
                         LEFT JOIN date_slots ds ON ds.destination_id = d.id
                         WHERE d.id = %s
                         GROUP BY d.id;
                         """,
-                        (destination_id,),
+                        (adv_days, adv_days, destination_id),
                     )
                     all_dest_rows = [dict(r) for r in cur.fetchall()]
                 else:
@@ -1396,15 +1398,16 @@ def fetch_shard_due_work_package(
                             COUNT(ds.id) FILTER (
                                 WHERE ds.is_active = TRUE
                                   AND ds.outbound_date::date >= CURRENT_DATE
-                                  AND ds.outbound_date::date <= (CURRENT_DATE + INTERVAL '330 days')
-                                  AND (ds.return_date IS NULL OR ds.return_date::date <= (CURRENT_DATE + INTERVAL '330 days'))
+                                  AND ds.outbound_date::date <= (CURRENT_DATE + (%s * INTERVAL '1 day'))
+                                  AND (ds.return_date IS NULL OR ds.return_date::date <= (CURRENT_DATE + (%s * INTERVAL '1 day')))
                             ) AS active_slot_count
                         FROM destinations d
                         LEFT JOIN date_slots ds ON ds.destination_id = d.id
                         WHERE d.is_active = TRUE
                         GROUP BY d.id
                         ORDER BY d.id ASC;
-                        """
+                        """,
+                        (adv_days, adv_days),
                     )
                     all_dest_rows = [dict(r) for r in cur.fetchall()]
 
@@ -1448,9 +1451,11 @@ def fetch_shard_due_work_package(
                     conditions.append("ds.is_active = TRUE")
                     if destination_id is None:
                         conditions.append("d.is_active = TRUE")
-                    conditions.append("ds.outbound_date::date <= (CURRENT_DATE + INTERVAL '330 days')")
+                    conditions.append("ds.outbound_date::date <= (CURRENT_DATE + (%s * INTERVAL '1 day'))")
+                    params.append(adv_days)
                     conditions.append("ds.outbound_date::date >= CURRENT_DATE")
-                    conditions.append("(ds.return_date IS NULL OR ds.return_date::date <= (CURRENT_DATE + INTERVAL '330 days'))")
+                    conditions.append("(ds.return_date IS NULL OR ds.return_date::date <= (CURRENT_DATE + (%s * INTERVAL '1 day')))")
+                    params.append(adv_days)
                     if not force_all:
                         conditions.append(
                             "(ds.last_checked_at IS NULL OR ds.last_checked_at <= NOW() - (GREATEST(0, d.check_interval_minutes - %s) * INTERVAL '1 minute'))"
@@ -2297,7 +2302,8 @@ def get_dashboard_summary() -> dict[str, Any]:
     Compute executive Top Metrics Ribbon KPIs and extraction source health stats
     in a single SQL CTE round-trip (cached for 30s, invalidated on any write).
     """
-    cache_key = ("get_dashboard_summary",)
+    adv_days = int(_cfg.GOOGLE_FLIGHTS_MAX_ADVANCE_DAYS)
+    cache_key = ("get_dashboard_summary", adv_days)
     hit, cached = _cache_get(cache_key)
     if hit:
         return cached
@@ -2315,15 +2321,15 @@ def get_dashboard_summary() -> dict[str, Any]:
                 COUNT(*) FILTER (WHERE ds.is_active = TRUE AND d.is_active = TRUE) AS active_date_slots,
                 COUNT(*) FILTER (
                     WHERE ds.is_active = TRUE AND d.is_active = TRUE
-                      AND ds.outbound_date::date <= CURRENT_DATE + INTERVAL '330 days'
+                      AND ds.outbound_date::date <= (CURRENT_DATE + (%s * INTERVAL '1 day'))
                       AND ds.outbound_date::date >= CURRENT_DATE
-                      AND (ds.return_date IS NULL OR ds.return_date::date <= CURRENT_DATE + INTERVAL '330 days')
+                      AND (ds.return_date IS NULL OR ds.return_date::date <= (CURRENT_DATE + (%s * INTERVAL '1 day')))
                 ) AS slots_in_window,
                 COUNT(*) FILTER (
                     WHERE ds.is_active = TRUE AND d.is_active = TRUE
                       AND (
-                          ds.outbound_date::date > CURRENT_DATE + INTERVAL '330 days'
-                          OR ds.return_date::date > CURRENT_DATE + INTERVAL '330 days'
+                          ds.outbound_date::date > (CURRENT_DATE + (%s * INTERVAL '1 day'))
+                          OR ds.return_date::date > (CURRENT_DATE + (%s * INTERVAL '1 day'))
                       )
                 ) AS slots_pending_release,
                 COUNT(*) FILTER (
@@ -2389,7 +2395,7 @@ def get_dashboard_summary() -> dict[str, Any]:
     """
     with get_connection() as conn:
         with conn.cursor() as cur:
-            cur.execute(cte_query)
+            cur.execute(cte_query, (adv_days, adv_days, adv_days, adv_days))
             row = cur.fetchone()
             counts = dict(row) if row else {}
 

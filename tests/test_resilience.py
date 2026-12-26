@@ -1321,5 +1321,440 @@ def test_diagnostic_collector_counts_empty_dom_and_empty_shell() -> None:
     assert data["tag_counts"]["empty_shell"] == 2
 
 
+def test_advance_window_default_is_329_and_db_has_no_hardcoded_330(monkeypatch: Any) -> None:
+    import importlib
+    import src.config as config_mod
+
+    monkeypatch.delenv("GOOGLE_FLIGHTS_MAX_ADVANCE_DAYS", raising=False)
+    reloaded = importlib.reload(config_mod)
+    assert reloaded.GOOGLE_FLIGHTS_MAX_ADVANCE_DAYS == 329
+
+    today = datetime.date.today()
+    d_329 = (today + datetime.timedelta(days=329)).strftime("%Y-%m-%d")
+    d_330 = (today + datetime.timedelta(days=330)).strftime("%Y-%m-%d")
+    assert reloaded.get_flight_window_status(d_329)["status"] == "ACTIVE_WINDOW"
+    assert reloaded.get_flight_window_status(d_330)["status"] == "FUTURE_RELEASE"
+
+    db_text = (ROOT_DIR / "src" / "db.py").read_text(encoding="utf-8")
+    assert "330 days" not in db_text
+    assert "(%s * INTERVAL '1 day')" in db_text
+
+
+def test_warp_refresh_retries_twice_on_persistent_same_bucket(caplog: Any) -> None:
+    trace_seq = iter(
+        [
+            (True, "2a09:bac1:7680::1"),
+            (True, "2a09:bac1:76a0::2"),
+            (True, "2a09:bac1:76c0::3"),
+            (True, "2a09:bac5:1234::9"),
+        ]
+    )
+    mono = {"t": 0.0}
+
+    def _fake_mono() -> float:
+        mono["t"] += 0.5
+        return mono["t"]
+
+    caplog.clear()
+    with (
+        caplog.at_level(logging.INFO, logger="flightpulse.scraper"),
+        patch.object(scraper_mod.shutil, "which", side_effect=lambda name: f"/usr/bin/{name}"),
+        patch.object(scraper_mod, "_probe_warp_trace", side_effect=lambda timeout_s=4.0: next(trace_seq)),
+        patch.object(scraper_mod.subprocess, "run", return_value=MagicMock(returncode=0)) as mock_subproc,
+        patch.object(scraper_mod.time, "sleep"),
+        patch.object(scraper_mod.time, "monotonic", side_effect=_fake_mono),
+    ):
+        ok = scraper_mod._refresh_warp_tunnel(timeout_s=25.0)
+
+    assert ok is True
+    assert mock_subproc.call_count == 6
+    assert any(
+        "[WARP_REFRESH]" in rec.message
+        and "rotated=True" in rec.message
+        and "bucket_changed=True" in rec.message
+        for rec in caplog.records
+    )
+
+
+def test_try_refresh_warp_in_place_preserves_google_cookies_unless_disabled() -> None:
+    warp_url = "socks5://127.0.0.1:40000"
+    google_cookie = {"name": "NID", "value": "warm123", "domain": ".google.com", "path": "/"}
+    bare_google_cookie = {"name": "AEC", "value": "aec456", "domain": "google.com", "path": "/"}
+    other_cookie = {"name": "OTHER", "value": "xyz", "domain": ".example.com", "path": "/"}
+
+    sess_keep = PooledPatchrightSession(proxy_url=warp_url, headless=True)
+    old_ctx_keep = MagicMock()
+    old_ctx_keep.cookies.return_value = [google_cookie, bare_google_cookie, other_cookie]
+    new_ctx_keep = MagicMock()
+    sess_keep._context = old_ctx_keep
+    sess_keep._browser = MagicMock()
+
+    def _launch_keep() -> None:
+        sess_keep._context = new_ctx_keep
+
+    setattr(sess_keep, "_launch_browser_and_context", _launch_keep)
+
+    with patch.object(scraper_mod, "_refresh_warp_tunnel", return_value=True):
+        assert sess_keep._try_refresh_warp_in_place(preserve_cookies=True) is True
+
+    assert new_ctx_keep.add_cookies.call_args_list[0].args[0] == [google_cookie, bare_google_cookie]
+    assert new_ctx_keep.add_cookies.call_args_list[1].args[0] == scraper_mod.GOOGLE_CONSENT_COOKIES
+
+    sess_drop = PooledPatchrightSession(proxy_url=warp_url, headless=True)
+    old_ctx_drop = MagicMock()
+    old_ctx_drop.cookies.return_value = [google_cookie]
+    new_ctx_drop = MagicMock()
+    sess_drop._context = old_ctx_drop
+    sess_drop._browser = MagicMock()
+
+    def _launch_drop() -> None:
+        sess_drop._context = new_ctx_drop
+
+    setattr(sess_drop, "_launch_browser_and_context", _launch_drop)
+
+    with patch.object(scraper_mod, "_refresh_warp_tunnel", return_value=True):
+        assert sess_drop._try_refresh_warp_in_place(preserve_cookies=False) is True
+
+    old_ctx_drop.cookies.assert_not_called()
+    new_ctx_drop.add_cookies.assert_not_called()
+
+
+def test_single_dest_rescue_recovers_after_cb_warp_bounce_back_from_zero_ok(caplog: Any) -> None:
+    warp_url = "socks5://127.0.0.1:40000"
+
+    class _RescueBounceSession:
+        def __init__(self, proxy_url: Optional[str] = None, warp_proxy_url: Optional[str] = None) -> None:
+            self.proxy_url = None
+            self._warp_proxy_url = warp_proxy_url or warp_url
+            self._bounce_attempts = 0
+
+        def start(self) -> "_RescueBounceSession":
+            return self
+
+        def reset_for_new_destination(self) -> None:
+            return None
+
+        def close(self) -> None:
+            return None
+
+        def can_recover_warp_from_direct(self) -> bool:
+            return self.proxy_url is None and self._warp_proxy_url is not None and self._bounce_attempts < 2
+
+        def try_recover_warp_from_direct(self, timeout_s: float = 15.0, preserve_cookies: bool = True) -> bool:
+            if not self.can_recover_warp_from_direct():
+                return False
+            self._bounce_attempts += 1
+            self.proxy_url = self._warp_proxy_url
+            return True
+
+    dest_slots = [
+        {
+            "id": 100 + i,
+            "destination_id": 1,
+            "destination_name": "RescueDest",
+            "origin": "MEX",
+            "destination": "MAD",
+            "gl": "MX",
+            "gl_pool": "MX",
+            "label": f"R1-{i}",
+            "outbound_date": f"2026-10-0{i}",
+            "return_date": f"2026-10-1{i}",
+            "google_flights_url": f"https://www.google.com/travel/flights?q=r1_{i}",
+        }
+        for i in range(1, 6)
+    ]
+    pkg = {
+        "batch_started_at": datetime.datetime(2026, 4, 15, 12, 0, tzinfo=datetime.timezone.utc),
+        "total_active_destinations": 1,
+        "assigned_destinations": [
+            {"id": 1, "name": "RescueDest", "origin": "MEX", "destination": "MAD", "gl": "MX", "gl_pool": "MX"}
+        ],
+        "due_slots": dest_slots,
+    }
+
+    flushed: list[dict[str, Any]] = []
+
+    def _fake_scrape_ok_on_warp(**kwargs: Any) -> Optional[SlotScrapeResult]:
+        if kwargs.get("proxy_url") == warp_url:
+            return _make_offer(12800.0, "MX")
+        return None
+
+    def _fake_flush(*, ram_results: Any, batch_started_at: Any, failed_slot_ids: Any = None) -> dict[str, Any]:
+        flushed.append(
+            {
+                "ram_ids": sorted(int(r["date_slot_id"]) for r in ram_results),
+                "failed_slot_ids": sorted(int(x) for x in (failed_slot_ids or [])),
+            }
+        )
+        return {
+            "snapshots_inserted": len(ram_results),
+            "slots_updated": len(ram_results),
+            "failed_touched": len(failed_slot_ids or []),
+            "skipped_stale": 0,
+            "stale_slot_ids": [],
+        }
+
+    with (
+        patch.object(runner_mod, "init_db"),
+        patch.object(runner_mod, "close_db_connection"),
+        patch.object(runner_mod, "fetch_shard_due_work_package", return_value=pkg),
+        patch.object(runner_mod, "get_proxy_pool", return_value=[None]),
+        patch.object(runner_mod, "PooledPatchrightSession", _RescueBounceSession),
+        patch.object(runner_mod, "scrape_date_slot_multi_gl", side_effect=_fake_scrape_ok_on_warp),
+        patch.object(runner_mod, "flush_shard_results_batch", side_effect=_fake_flush),
+        patch.object(runner_mod, "evaluate_slot_alert_triggers", return_value=None),
+        patch.object(runner_mod.time, "sleep"),
+    ):
+        summary = run_sharded_dispatcher(
+            max_slots=10,
+            force_all=True,
+            soft_budget_seconds=600,
+            max_consecutive_dest_failures=3,
+        )
+
+    assert summary["scraped_ok"] == 5
+    assert summary["failed"] == 0
+    assert summary["circuit_skipped"] == 0
+    assert len(flushed) == 1
+    assert flushed[0]["ram_ids"] == [101, 102, 103, 104, 105]
+    assert flushed[0]["failed_slot_ids"] == []
+
+    dead_calls: list[str] = []
+    caplog.clear()
+    with (
+        caplog.at_level(logging.WARNING, logger="flightpulse.runner"),
+        patch.object(runner_mod, "init_db"),
+        patch.object(runner_mod, "close_db_connection"),
+        patch.object(runner_mod, "fetch_shard_due_work_package", return_value=pkg),
+        patch.object(runner_mod, "get_proxy_pool", return_value=[None]),
+        patch.object(runner_mod, "PooledPatchrightSession", _RescueBounceSession),
+        patch.object(
+            runner_mod,
+            "scrape_date_slot_multi_gl",
+            side_effect=lambda **kw: dead_calls.append(str(kw.get("url"))) and None,
+        ),
+        patch.object(runner_mod, "flush_shard_results_batch", side_effect=_fake_flush),
+        patch.object(runner_mod, "evaluate_slot_alert_triggers", return_value=None),
+        patch.object(runner_mod.time, "sleep"),
+    ):
+        dead_summary = run_sharded_dispatcher(
+            max_slots=10,
+            force_all=True,
+            soft_budget_seconds=600,
+            max_consecutive_dest_failures=3,
+        )
+
+    assert dead_summary["scraped_ok"] == 0
+    assert dead_summary["failed"] == 3
+    assert dead_summary["circuit_skipped"] == 2
+    assert len(dead_calls) == 5
+    assert any(
+        "[WARM_RECOVERY] Aborting cold recovery pass after 2 consecutive failures" in rec.message
+        for rec in caplog.records
+    )
+
+
+def test_multi_dest_last_dest_recovers_after_cb_warp_bounce_back_with_warm_session() -> None:
+    warp_url = "socks5://127.0.0.1:40000"
+
+    class _ScanBounceSession:
+        def __init__(self, proxy_url: Optional[str] = None, warp_proxy_url: Optional[str] = None) -> None:
+            self.proxy_url = proxy_url
+            self._warp_proxy_url = warp_url
+            self.bounce_attempts = 0
+
+        def start(self) -> "_ScanBounceSession":
+            return self
+
+        def reset_for_new_destination(self) -> None:
+            return None
+
+        def close(self) -> None:
+            return None
+
+        def can_recover_warp_from_direct(self) -> bool:
+            return self.proxy_url is None and self._warp_proxy_url is not None and self.bounce_attempts < 2
+
+        def try_recover_warp_from_direct(self, timeout_s: float = 15.0, preserve_cookies: bool = True) -> bool:
+            if not self.can_recover_warp_from_direct():
+                return False
+            self.bounce_attempts += 1
+            self.proxy_url = self._warp_proxy_url
+            return True
+
+    dest1_slots = [
+        {
+            "id": 100 + i,
+            "destination_id": 1,
+            "destination_name": "Dest1",
+            "origin": "MEX",
+            "destination": "MAD",
+            "gl": "MX",
+            "gl_pool": "MX",
+            "label": f"D1-{i}",
+            "outbound_date": f"2026-10-0{i}",
+            "return_date": f"2026-10-1{i}",
+            "google_flights_url": f"https://www.google.com/travel/flights?q=d1_{i}",
+        }
+        for i in range(1, 3)
+    ]
+    dest2_slots = [
+        {
+            "id": 200 + i,
+            "destination_id": 2,
+            "destination_name": "Dest2",
+            "origin": "MEX",
+            "destination": "NRT",
+            "gl": "MX",
+            "gl_pool": "MX",
+            "label": f"D2-{i}",
+            "outbound_date": f"2026-11-0{i}",
+            "return_date": f"2026-11-1{i}",
+            "google_flights_url": f"https://www.google.com/travel/flights?q=d2_{i}",
+        }
+        for i in range(1, 6)
+    ]
+    pkg = {
+        "batch_started_at": datetime.datetime(2026, 4, 15, 12, 0, tzinfo=datetime.timezone.utc),
+        "total_active_destinations": 2,
+        "assigned_destinations": [
+            {"id": 1, "name": "Dest1", "origin": "MEX", "destination": "MAD", "gl": "MX", "gl_pool": "MX"},
+            {"id": 2, "name": "Dest2", "origin": "MEX", "destination": "NRT", "gl": "MX", "gl_pool": "MX"},
+        ],
+        "due_slots": dest1_slots + dest2_slots,
+    }
+
+    flushed: list[dict[str, Any]] = []
+
+    def _fake_scrape(**kwargs: Any) -> Optional[SlotScrapeResult]:
+        url = str(kwargs.get("url"))
+        sess = kwargs.get("pooled_session")
+        proxy = kwargs.get("proxy_url")
+        if "q=d1_" in url:
+            return _make_offer(12000.0, "MX")
+        if "q=d2_" in url:
+            if sess is not None and sess.bounce_attempts == 0:
+                sess.proxy_url = None
+                return None
+            if proxy == warp_url:
+                return _make_offer(15000.0, "MX")
+            return None
+        return None
+
+    def _fake_flush(*, ram_results: Any, batch_started_at: Any, failed_slot_ids: Any = None) -> dict[str, Any]:
+        flushed.append(
+            {
+                "ram_ids": sorted(int(r["date_slot_id"]) for r in ram_results),
+                "failed_slot_ids": sorted(int(x) for x in (failed_slot_ids or [])),
+            }
+        )
+        return {
+            "snapshots_inserted": len(ram_results),
+            "slots_updated": len(ram_results),
+            "failed_touched": len(failed_slot_ids or []),
+            "skipped_stale": 0,
+            "stale_slot_ids": [],
+        }
+
+    with (
+        patch.object(runner_mod, "init_db"),
+        patch.object(runner_mod, "close_db_connection"),
+        patch.object(runner_mod, "fetch_shard_due_work_package", return_value=pkg),
+        patch.object(runner_mod, "get_proxy_pool", return_value=[warp_url, None]),
+        patch.object(runner_mod, "PooledPatchrightSession", _ScanBounceSession),
+        patch.object(runner_mod, "scrape_date_slot_multi_gl", side_effect=_fake_scrape),
+        patch.object(runner_mod, "flush_shard_results_batch", side_effect=_fake_flush),
+        patch.object(runner_mod, "evaluate_slot_alert_triggers", return_value=None),
+        patch.object(runner_mod.time, "sleep"),
+    ):
+        summary = run_sharded_dispatcher(
+            max_slots=10,
+            force_all=True,
+            soft_budget_seconds=600,
+            max_consecutive_dest_failures=3,
+        )
+
+    assert summary["scraped_ok"] == 7
+    assert summary["failed"] == 0
+    assert summary["circuit_skipped"] == 0
+    assert len(flushed) == 1
+    assert flushed[0]["ram_ids"] == [101, 102, 201, 202, 203, 204, 205]
+    assert flushed[0]["failed_slot_ids"] == []
+
+
+def test_format_failure_reason_prioritizes_diagnostic_fields_before_url() -> None:
+    dummy = MagicMock()
+    dummy._last_diag = {
+        "final_url": "https://www.google.com/travel/flights/search?tfs=" + "A" * 160,
+        "reason": "empty_dom",
+        "via": "direct",
+        "gl": "MX",
+        "http": 200,
+        "rpc": "none",
+    }
+    rendered = runner_mod._format_failure_reason(None, dummy)
+    prefix = rendered[:100]
+    for token in ("reason=empty_dom", "via=direct", "gl=MX", "http=200", "rpc=none"):
+        assert token in prefix
+    assert len(rendered) <= 240
+
+
+def test_consolidate_diagnostics_preserves_control_events_under_error_flood(tmp_path: Path) -> None:
+    from scripts.consolidate_diagnostics import consolidate_diagnostics
+
+    events: list[dict[str, str]] = [
+        {"level": "ERROR", "message": f"All 3 extraction layers failed for slot {idx}"}
+        for idx in range(80)
+    ]
+    events.extend(
+        [
+            {"level": "INFO", "message": "[WARP_REFRESH] rotated=True bucket_changed=True"},
+            {"level": "WARNING", "message": "[WARP_BOUNCE_BACK] restored WARP proxy"},
+            {"level": "INFO", "message": "[CIRCUIT_BREAKER] tripped after 3 failures"},
+        ]
+    )
+    diag_dir = tmp_path / "diag"
+    diag_dir.mkdir()
+    (diag_dir / "diag_scan_0.json").write_text(
+        json.dumps(
+            {
+                "phase": "scan",
+                "shard_index": 0,
+                "elapsed_seconds": 5.0,
+                "total_due": 1,
+                "scraped_ok": 1,
+                "failed": 0,
+                "circuit_skipped": 0,
+                "deferred": 0,
+                "interrupted": False,
+                "stop_reason": None,
+                "unhandled_exception": None,
+                "tier_telemetry": {"warp": 1},
+                "failed_slots": [],
+                "tag_counts": {"warnings": 1, "errors": 80},
+                "events": events,
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    result = consolidate_diagnostics(
+        diagnostics_dir=str(diag_dir),
+        expected_scan_shards=1,
+        expected_rescue_shards=0,
+    )
+    markdown = result["markdown"]
+    assert "#### Eventos de control y red" in markdown
+    assert "#### Errores de extraccion y otros" in markdown
+    control_section = markdown.split("#### Eventos de control y red", 1)[1].split(
+        "#### Errores de extraccion y otros", 1
+    )[0]
+    assert "[WARP_REFRESH]" in control_section
+    assert "[WARP_BOUNCE_BACK]" in control_section
+    assert "[CIRCUIT_BREAKER]" in control_section
+
+
+
+
 
 

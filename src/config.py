@@ -80,7 +80,7 @@ DEFAULT_CHECK_INTERVAL_MINUTES: int = int(_get_setting("DEFAULT_CHECK_INTERVAL_M
 DUE_GRACE_MINUTES: int = int(_get_setting("DUE_GRACE_MINUTES", "5"))
 
 # Google Flights Schedule Advance Booking Window (airline industry 330-337 day release)
-GOOGLE_FLIGHTS_MAX_ADVANCE_DAYS: int = int(_get_setting("GOOGLE_FLIGHTS_MAX_ADVANCE_DAYS", "330"))
+GOOGLE_FLIGHTS_MAX_ADVANCE_DAYS: int = int(_get_setting("GOOGLE_FLIGHTS_MAX_ADVANCE_DAYS", "329"))
 
 # Default Locale & Multi-GL Competition Settings
 DEFAULT_CURRENCY: str = _get_setting("DEFAULT_CURRENCY", "MXN")

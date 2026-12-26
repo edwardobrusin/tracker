@@ -192,10 +192,35 @@ def _format_failure_reason(exc_text: Optional[str], session: Any) -> str:
         return sanitize_log_text(exc_text)[:240]
     last_diag = getattr(session, "_last_diag", None)
     if isinstance(last_diag, dict):
-        try:
-            rendered = json.dumps(last_diag, ensure_ascii=False, separators=(",", ":"), default=str)
-        except Exception:
-            rendered = str(last_diag)
+        priority_keys = ("reason", "via", "gl", "http", "rpc", "title")
+        parts: list[str] = []
+        seen: set[str] = set()
+        for key in priority_keys:
+            if key in last_diag:
+                val = last_diag.get(key)
+                if val is not None and str(val).strip() != "":
+                    parts.append(f"{key}={val}")
+                    seen.add(key)
+        for key, val in last_diag.items():
+            key_str = str(key)
+            if key_str in seen or key_str == "final_url":
+                continue
+            if val is not None and str(val).strip() != "":
+                val_text = str(val)
+                if len(val_text) <= 80:
+                    parts.append(f"{key_str}={val_text}")
+                    seen.add(key_str)
+        if "final_url" in last_diag:
+            final_url = last_diag.get("final_url")
+            if final_url is not None and str(final_url).strip() != "":
+                parts.append(f"final_url={str(final_url)[:80]}")
+        if parts:
+            rendered = " ".join(parts)
+        else:
+            try:
+                rendered = json.dumps(last_diag, ensure_ascii=False, separators=(",", ":"), default=str)
+            except Exception:
+                rendered = str(last_diag)
         return sanitize_log_text(rendered)[:240]
     if isinstance(last_diag, str) and last_diag.strip():
         return sanitize_log_text(last_diag.strip())[:240]
@@ -444,6 +469,7 @@ def run_sharded_dispatcher(
     ram_failed_slot_ids: list[int] = []
     failed_for_recovery: list[dict[str, Any]] = []
     cb_recovery_candidates: list[dict[str, Any]] = []
+    warp_recovered_after_cb: bool = False
 
     def _append_ram_success(
         s_id: int,
@@ -849,7 +875,20 @@ def run_sharded_dispatcher(
                                 remaining_dest_slots,
                             )
                             circuit_skipped += remaining_dest_slots
-                            if scraped_ok == 0 and soft_budget_seconds > 0:
+                            recovered_warp_here: bool = False
+                            if (
+                                session is not None
+                                and current_channel is None
+                                and hasattr(session, "can_recover_warp_from_direct")
+                                and session.can_recover_warp_from_direct()
+                                and session.try_recover_warp_from_direct()
+                            ):
+                                recovered_warp_here = True
+                                current_channel = session.proxy_url
+                                consecutive_direct_slot_failures = 0
+                                consecutive_dest_failures = 0
+                                warp_recovered_after_cb = True
+                            if soft_budget_seconds > 0 and (scraped_ok == 0 or recovered_warp_here):
                                 for past_slot in dest_slots[: slot_idx + 1]:
                                     ps_id = int(past_slot["id"])
                                     if ps_id in ram_failed_slot_ids:
@@ -886,16 +925,6 @@ def run_sharded_dispatcher(
                                         }
                                     )
                             failed_for_recovery = [r for r in failed_for_recovery if r["d_id"] != d_id]
-                            if (
-                                session is not None
-                                and current_channel is None
-                                and hasattr(session, "can_recover_warp_from_direct")
-                                and session.can_recover_warp_from_direct()
-                                and session.try_recover_warp_from_direct()
-                            ):
-                                current_channel = session.proxy_url
-                                consecutive_direct_slot_failures = 0
-                                consecutive_dest_failures = 0
                             break
 
                     if (
@@ -1004,13 +1033,14 @@ def run_sharded_dispatcher(
         )
         if (
             cb_recovery_candidates
-            and scraped_ok > 0
+            and (scraped_ok > 0 or warp_recovered_after_cb)
             and not interrupted
             and soft_budget_seconds > 0
             and remaining_budget >= 240.0
             and session is not None
             and stop_reason() is None
         ):
+            cb_rec_consecutive_failures = 0
             for rec in cb_recovery_candidates:
                 if stop_reason() is not None:
                     break
@@ -1045,6 +1075,7 @@ def run_sharded_dispatcher(
                     )
                 rec_eff_price = _effective_result_price(rec_res)
                 if rec_res is not None and rec_eff_price is not None and rec_eff_price > 0:
+                    cb_rec_consecutive_failures = 0
                     scraped_ok += 1
                     if rec.get("was_circuit_skipped"):
                         circuit_skipped = max(0, circuit_skipped - 1)
@@ -1081,6 +1112,13 @@ def run_sharded_dispatcher(
                         rec_item_summary["winning_gl"],
                         float(rec_eff_price),
                     )
+                else:
+                    cb_rec_consecutive_failures += 1
+                    if scraped_ok == 0 and cb_rec_consecutive_failures >= 2:
+                        logger.warning(
+                            "[WARM_RECOVERY] Aborting cold recovery pass after 2 consecutive failures"
+                        )
+                        break
     except (_GracefulShutdown, KeyboardInterrupt) as interrupt_exc:
         interrupted = True
         captured_stop_reason = stop_reason() or type(interrupt_exc).__name__

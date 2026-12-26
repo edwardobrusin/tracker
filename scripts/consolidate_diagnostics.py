@@ -8,12 +8,31 @@ from typing import Any
 
 MAX_MARKDOWN_CHARS = 40000
 MAX_FAILED_SLOT_ROWS = 50
-MAX_EVENT_ROWS = 60
+MAX_CONTROL_EVENT_ROWS = 40
+MAX_OTHER_EVENT_ROWS = 30
 MAX_REASON_CHARS = 140
 NO_EVENTS_MESSAGE = "Sin incidentes ni warnings en esta corrida."
 
 _PHASE_ORDER = {"scan": 0, "rescue": 1}
 _SEVERITY_ORDER = {"CRITICAL": 0, "ERROR": 0, "WARNING": 1, "INFO": 2, "DEBUG": 3}
+_CONTROL_EVENT_MARKERS = (
+    "[CIRCUIT_BREAKER]",
+    "[WARM_RECOVERY]",
+    "[GRACEFUL_STOP]",
+    "[WARP_CLI]",
+    "[WARP_FAIL_DIAG]",
+    "[WARP_REFRESH]",
+    "[WARP_BOUNCE_BACK]",
+    "[NEON_RETRY]",
+    "switching pooled browser session",
+    "WARP yielded no offers",
+    "currency_mismatch",
+    "multi_gl:",
+)
+
+
+def _is_control_event(message: str) -> bool:
+    return any(marker in message for marker in _CONTROL_EVENT_MARKERS)
 
 
 def _to_int(value: Any, default: int = 0) -> int:
@@ -391,24 +410,46 @@ def consolidate_diagnostics(
 
     lines.extend(["", "### Eventos consolidados", ""])
     if grouped_events:
-        sorted_events = sorted(
-            grouped_events.items(),
-            key=lambda kv: (
+        def _event_sort_key(kv: tuple[tuple[str, str, str], dict[str, Any]]) -> tuple[int, int, int, str]:
+            return (
                 _SEVERITY_ORDER.get(kv[0][1], 9),
                 -kv[1]["count"],
                 _PHASE_ORDER.get(kv[0][0], 9),
                 kv[0][2],
-            ),
-        )
-        shown_events = sorted_events[:MAX_EVENT_ROWS]
-        for (phase, level, message), info in shown_events:
-            shards = ",".join(sorted(info["shards"]))
-            lines.append(f"- `[{phase.upper()}] [{level}]` (x{info['count']}, {shards}) {message}")
-        if len(sorted_events) > MAX_EVENT_ROWS:
-            lines.append("")
-            lines.append(
-                f"_Mostrando {MAX_EVENT_ROWS} de {len(sorted_events)} grupos de eventos._"
             )
+
+        control_events = sorted(
+            (kv for kv in grouped_events.items() if _is_control_event(kv[0][2])),
+            key=_event_sort_key,
+        )
+        other_events = sorted(
+            (kv for kv in grouped_events.items() if not _is_control_event(kv[0][2])),
+            key=_event_sort_key,
+        )
+
+        if control_events:
+            lines.extend(["#### Eventos de control y red", ""])
+            for (phase, level, message), info in control_events[:MAX_CONTROL_EVENT_ROWS]:
+                shards = ",".join(sorted(info["shards"]))
+                lines.append(f"- `[{phase.upper()}] [{level}]` (x{info['count']}, {shards}) {message}")
+            if len(control_events) > MAX_CONTROL_EVENT_ROWS:
+                lines.append("")
+                lines.append(
+                    f"_Mostrando {MAX_CONTROL_EVENT_ROWS} de {len(control_events)} grupos de eventos._"
+                )
+
+        if other_events:
+            if control_events:
+                lines.append("")
+            lines.extend(["#### Errores de extraccion y otros", ""])
+            for (phase, level, message), info in other_events[:MAX_OTHER_EVENT_ROWS]:
+                shards = ",".join(sorted(info["shards"]))
+                lines.append(f"- `[{phase.upper()}] [{level}]` (x{info['count']}, {shards}) {message}")
+            if len(other_events) > MAX_OTHER_EVENT_ROWS:
+                lines.append("")
+                lines.append(
+                    f"_Mostrando {MAX_OTHER_EVENT_ROWS} de {len(other_events)} grupos de eventos._"
+                )
     else:
         lines.append(NO_EVENTS_MESSAGE)
 
