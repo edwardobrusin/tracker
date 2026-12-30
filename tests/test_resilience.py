@@ -2002,6 +2002,644 @@ def test_runner_phase3_closes_db_before_telegram_dispatch() -> None:
     assert events[-1] == "close_db"
 
 
+def test_zero_db_worker_mode_never_touches_neon_and_writes_results_json(tmp_path: Path) -> None:
+    results_file = tmp_path / "results_scan_0.json"
+    batch_dt = datetime.datetime(2026, 12, 30, 10, 0, 0, tzinfo=datetime.timezone.utc)
+    dest = {
+        "id": 1,
+        "name": "Madrid",
+        "origin": "MEX",
+        "destination": "MAD",
+        "trip_type": "round-trip",
+        "currency": "MXN",
+        "gl": "MX",
+        "gl_pool": "MX",
+        "hl": "es",
+        "target_price": 18000.0,
+        "check_interval_minutes": 60,
+        "filter_config": {},
+        "is_active": True,
+    }
+    slots = [
+        {
+            "id": 101,
+            "destination_id": 1,
+            "destination_name": "Madrid",
+            "origin": "MEX",
+            "destination_code": "MAD",
+            "label": "Slot-OK",
+            "outbound_date": "2027-05-01",
+            "return_date": "2027-05-12",
+            "google_flights_url": "https://www.google.com/travel/flights?q=ok",
+            "target_price": 18000.0,
+            "currency": "MXN",
+            "gl": "MX",
+            "gl_pool": "MX",
+            "hl": "es",
+            "filter_config": {},
+            "historical_min_price": 17500.0,
+            "last_alerted_at": datetime.datetime(2026, 12, 20, 8, 0, 0, tzinfo=datetime.timezone.utc),
+            "last_alerted_price": 17500.0,
+            "prev_effective_price": 17900.0,
+            "last_atl_alerted_price": None,
+        },
+        {
+            "id": 102,
+            "destination_id": 1,
+            "destination_name": "Madrid",
+            "origin": "MEX",
+            "destination_code": "MAD",
+            "label": "Slot-Fail",
+            "outbound_date": "2027-05-15",
+            "return_date": "2027-05-25",
+            "google_flights_url": "https://www.google.com/travel/flights?q=fail",
+            "target_price": 18000.0,
+            "currency": "MXN",
+            "gl": "MX",
+            "gl_pool": "MX",
+            "hl": "es",
+            "filter_config": {},
+        },
+    ]
+    pkg = {
+        "shard_index": 0,
+        "total_shards": 2,
+        "all_active_destinations": [dest],
+        "assigned_destinations": [dest],
+        "due_slots": slots,
+    }
+
+    class _ZeroDbSession:
+        def __init__(self, **_kwargs: Any) -> None:
+            self.proxy_url = None
+            self._last_diag = {}
+
+        def start(self) -> "_ZeroDbSession":
+            return self
+
+        def reset_for_new_destination(self) -> None:
+            return None
+
+        def close(self) -> None:
+            return None
+
+    def _forbidden(*_args: Any, **_kwargs: Any) -> Any:
+        raise AssertionError("Neon DB and Telegram calls are forbidden in Zero-DB worker mode")
+
+    def _fake_scrape(**kwargs: Any) -> Optional[SlotScrapeResult]:
+        if "q=ok" in str(kwargs.get("url")):
+            return _make_offer(14200.0, "MX")
+        return None
+
+    with (
+        patch.object(runner_mod, "init_db", side_effect=_forbidden),
+        patch.object(runner_mod, "fetch_shard_due_work_package", side_effect=_forbidden),
+        patch.object(runner_mod, "flush_shard_results_batch", side_effect=_forbidden),
+        patch.object(runner_mod, "record_alerts_batch", side_effect=_forbidden),
+        patch.object(runner_mod, "close_db_connection", side_effect=_forbidden),
+        patch.object(runner_mod, "send_telegram_message", side_effect=_forbidden),
+        patch.object(runner_mod, "get_proxy_pool", return_value=[None]),
+        patch.object(runner_mod, "PooledPatchrightSession", _ZeroDbSession),
+        patch.object(runner_mod, "scrape_date_slot_multi_gl", side_effect=_fake_scrape),
+        patch.object(runner_mod.time, "sleep"),
+    ):
+        summary = run_sharded_dispatcher(
+            max_slots=10,
+            force_all=True,
+            shard_index=0,
+            total_shards=2,
+            soft_budget_seconds=120,
+            batch_started_at_override=batch_dt,
+            work_package_override=pkg,
+            results_out_path=str(results_file),
+        )
+
+    assert summary["scraped_ok"] == 1
+    assert summary["failed"] == 1
+    assert summary["alerts_sent"] == 0
+    assert results_file.is_file()
+
+    written = json.loads(results_file.read_text(encoding="utf-8"))
+    assert written["schema_version"] == 1
+    assert written["shard_index"] == 0
+    assert written["batch_started_at"] == batch_dt.isoformat()
+    assert len(written["ram_results"]) == 1
+    assert written["ram_results"][0]["date_slot_id"] == 101
+    assert written["ram_results"][0]["cheapest_tab_price"] == 14200.0
+    assert written["ram_failed_slot_ids"] == [102]
+    assert list(written["dest_meta_map"].keys()) == ["1"]
+    assert list(written["slot_meta_by_id"].keys()) == ["101"]
+
+
+def test_centralized_audit_flushes_results_audits_missing_closes_db_before_telegram(tmp_path: Path) -> None:
+    plan_ts = "2026-12-30T12:00:00+00:00"
+    expected_plan_dt = datetime.datetime(2026, 12, 30, 12, 0, 0, tzinfo=datetime.timezone.utc)
+    manifest_path = tmp_path / "plan_manifest.json"
+    missing_out_path = tmp_path / "missing_slots.json"
+    results_dir = tmp_path / "results_scan"
+    results_dir.mkdir()
+
+    manifest_path.write_text(
+        json.dumps(
+            {
+                "plan_started_at": plan_ts,
+                "total_shards": 2,
+                "total_due_slots": 3,
+                "planned_slot_ids": [101, 201, 301],
+                "force_all": True,
+                "max_slots": 500,
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    offer_breach = _make_offer(13900.0, "MX").to_dict()
+    offer_breach["winning_gl"] = "MX"
+    offer_high = _make_offer(24500.0, "MX").to_dict()
+    offer_high["winning_gl"] = "MX"
+
+    (results_dir / "results_scan_0.json").write_text(
+        json.dumps(
+            {
+                "schema_version": 1,
+                "shard_index": 0,
+                "batch_started_at": plan_ts,
+                "ram_results": [
+                    {
+                        "date_slot_id": 101,
+                        "destination_id": 1,
+                        "scraped_at": "2026-12-30T12:03:00+00:00",
+                        "cheapest_tab_price": 13900.0,
+                        "best_tab_price": 14200.0,
+                        "cheapest_airline": "TestAir",
+                        "cheapest_stops": "1 escala",
+                        "cheapest_duration": "10 h 00 min",
+                        "cheapest_dep_arr": "08:00 - 18:00",
+                        "origin_airport": "MEX",
+                        "destination_airport": "MAD",
+                        "best_airline": None,
+                        "best_stops": None,
+                        "best_duration": None,
+                        "best_origin_airport": None,
+                        "best_destination_airport": None,
+                        "is_self_transfer": False,
+                        "winning_gl": "MX",
+                        "extraction_source": "patchright_dom",
+                        "raw_top_offers": [],
+                        "scrape_dict": offer_breach,
+                    }
+                ],
+                "ram_failed_slot_ids": [],
+                "dest_meta_map": {
+                    "1": {
+                        "id": 1,
+                        "name": "Madrid",
+                        "origin": "MEX",
+                        "destination": "MAD",
+                        "currency": "MXN",
+                        "gl": "MX",
+                        "gl_pool": ["MX"],
+                        "target_price": 16000.0,
+                        "filter_config": {},
+                    }
+                },
+                "slot_meta_by_id": {
+                    "101": {
+                        "id": 101,
+                        "destination_id": 1,
+                        "destination_name": "Madrid",
+                        "origin": "MEX",
+                        "destination_code": "MAD",
+                        "label": "Ago 01 - Ago 15",
+                        "outbound_date": "2027-08-01",
+                        "return_date": "2027-08-15",
+                        "google_flights_url": "https://www.google.com/travel/flights?curr=MXN&gl=MX&hl=es",
+                        "currency": "MXN",
+                        "gl": "MX",
+                        "target_price": 16000.0,
+                        "historical_min_price": 17500.0,
+                        "last_alerted_at": None,
+                        "last_alerted_price": None,
+                        "prev_effective_price": 17800.0,
+                        "last_atl_alerted_price": None,
+                    }
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    (results_dir / "results_scan_1.json").write_text(
+        json.dumps(
+            {
+                "schema_version": 1,
+                "shard_index": 1,
+                "batch_started_at": plan_ts,
+                "ram_results": [
+                    {
+                        "date_slot_id": 201,
+                        "destination_id": 2,
+                        "scraped_at": "2026-12-30T12:04:00+00:00",
+                        "cheapest_tab_price": 24500.0,
+                        "best_tab_price": 24800.0,
+                        "cheapest_airline": "TestAir",
+                        "cheapest_stops": "1 escala",
+                        "cheapest_duration": "14 h 00 min",
+                        "cheapest_dep_arr": "09:00 - 23:00",
+                        "origin_airport": "MEX",
+                        "destination_airport": "NRT",
+                        "best_airline": None,
+                        "best_stops": None,
+                        "best_duration": None,
+                        "best_origin_airport": None,
+                        "best_destination_airport": None,
+                        "is_self_transfer": False,
+                        "winning_gl": "MX",
+                        "extraction_source": "patchright_dom",
+                        "raw_top_offers": [],
+                        "scrape_dict": offer_high,
+                    }
+                ],
+                "ram_failed_slot_ids": [101, 301, 301],
+                "dest_meta_map": {
+                    "2": {
+                        "id": 2,
+                        "name": "Tokio",
+                        "origin": "MEX",
+                        "destination": "NRT",
+                        "currency": "MXN",
+                        "gl": "MX",
+                        "gl_pool": ["MX"],
+                        "target_price": 19000.0,
+                        "filter_config": {},
+                    }
+                },
+                "slot_meta_by_id": {
+                    "201": {
+                        "id": 201,
+                        "destination_id": 2,
+                        "destination_name": "Tokio",
+                        "origin": "MEX",
+                        "destination_code": "NRT",
+                        "label": "Sep 01 - Sep 15",
+                        "outbound_date": "2027-09-01",
+                        "return_date": "2027-09-15",
+                        "google_flights_url": "https://www.google.com/travel/flights?curr=MXN&gl=MX&hl=es",
+                        "currency": "MXN",
+                        "gl": "MX",
+                        "target_price": 19000.0,
+                        "historical_min_price": 23000.0,
+                        "last_alerted_at": None,
+                        "last_alerted_price": None,
+                        "prev_effective_price": 24000.0,
+                        "last_atl_alerted_price": None,
+                    }
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    events: list[str] = []
+    flush_calls: list[dict[str, Any]] = []
+    recorded_batches: list[Any] = []
+
+    def _fake_init_db(*_args: Any, **_kwargs: Any) -> None:
+        events.append("init_db")
+
+    def _fake_flush(*, ram_results: Any, batch_started_at: Any, failed_slot_ids: Any = None) -> dict[str, Any]:
+        events.append("flush")
+        flush_calls.append(
+            {
+                "slot_ids": [int(r["date_slot_id"]) for r in ram_results],
+                "batch_started_at": batch_started_at,
+                "failed_slot_ids": list(failed_slot_ids or []),
+            }
+        )
+        return {
+            "snapshots_inserted": len(ram_results),
+            "slots_updated": len(ram_results),
+            "failed_touched": len(failed_slot_ids or []),
+            "skipped_stale": 0,
+            "stale_slot_ids": [],
+        }
+
+    def _fake_fetch_missing(planned_ids: Any, since_ts: Any) -> list[tuple[int, int]]:
+        events.append("fetch_missing")
+        assert list(planned_ids) == [101, 201, 301]
+        assert since_ts == plan_ts
+        return [(301, 2)]
+
+    def _fake_fetch_rescue_pkg(**kwargs: Any) -> dict[str, Any]:
+        events.append("fetch_rescue_pkg")
+        assert kwargs.get("slot_ids") == [301]
+        return {
+            "shard_index": 0,
+            "total_shards": 1,
+            "all_active_destinations": [{"id": 2, "name": "Tokio", "origin": "MEX", "destination": "NRT"}],
+            "assigned_destinations": [{"id": 2, "name": "Tokio", "origin": "MEX", "destination": "NRT"}],
+            "due_slots": [
+                {
+                    "id": 301,
+                    "destination_id": 2,
+                    "destination_name": "Tokio",
+                    "outbound_date": "2027-09-20",
+                    "return_date": "2027-09-30",
+                    "last_checked_at": datetime.datetime(2026, 12, 29, 10, 0, tzinfo=datetime.timezone.utc),
+                }
+            ],
+        }
+
+    def _fake_close_db() -> None:
+        if "close_db" not in events:
+            assert missing_out_path.is_file()
+            saved_rescue = json.loads(missing_out_path.read_text(encoding="utf-8"))
+            assert "rescue_work_packages" in saved_rescue
+            events.append("rescue_packaged")
+        events.append("close_db")
+
+    def _fake_telegram(msg_html: str) -> tuple[bool, str]:
+        events.append("telegram")
+        assert "Madrid" in msg_html
+        return True, "OK"
+
+    def _fake_record_alerts(batches: Any) -> None:
+        events.append("record_alerts")
+        recorded_batches.extend(batches)
+
+    with (
+        patch.object(runner_mod, "init_db", side_effect=_fake_init_db),
+        patch.object(runner_mod, "flush_shard_results_batch", side_effect=_fake_flush),
+        patch.object(runner_mod, "fetch_missing_slots_since", side_effect=_fake_fetch_missing),
+        patch.object(runner_mod, "fetch_shard_due_work_package", side_effect=_fake_fetch_rescue_pkg),
+        patch.object(runner_mod, "close_db_connection", side_effect=_fake_close_db),
+        patch.object(runner_mod, "send_telegram_message", side_effect=_fake_telegram),
+        patch.object(runner_mod, "record_alerts_batch", side_effect=_fake_record_alerts),
+        patch.object(runner_mod, "_is_slot_future_release", return_value=False),
+    ):
+        audit_res = runner_mod.audit_missing_slots(
+            plan_manifest_path=str(manifest_path),
+            missing_out=str(missing_out_path),
+            results_dir=str(results_dir),
+        )
+
+    assert len(flush_calls) == 1
+    assert flush_calls[0]["slot_ids"] == [101, 201]
+    assert flush_calls[0]["failed_slot_ids"] == [301]
+    assert flush_calls[0]["batch_started_at"] == expected_plan_dt
+
+    assert audit_res["missing_count"] == 1
+    assert audit_res["shards"] == {"0": [301]}
+    missing_json = json.loads(missing_out_path.read_text(encoding="utf-8"))
+    assert list(missing_json["rescue_work_packages"].keys()) == list(missing_json["shards"].keys())
+    assert missing_json["rescue_work_packages"]["0"]["due_slots"][0]["id"] == 301
+
+    assert len(recorded_batches) == 1
+    assert recorded_batches[0]["destination_id"] == 1
+    assert any("TARGET_BREACH" in s["trigger_type"] for s in recorded_batches[0]["triggered_slots"])
+
+    first_close_idx = events.index("close_db")
+    assert events.index("flush") < first_close_idx
+    assert events.index("fetch_missing") < first_close_idx
+    assert events.index("fetch_rescue_pkg") < first_close_idx
+    assert events.index("rescue_packaged") < first_close_idx
+    assert first_close_idx < events.index("telegram") < events.index("record_alerts")
+    assert events[-1] == "close_db"
+
+
+def test_plan_manifest_roundtrip_preserves_datetime_and_decimal_types(tmp_path: Path) -> None:
+    from decimal import Decimal as Dec
+
+    manifest_out = tmp_path / "plan_manifest.json"
+    ts_checked = datetime.datetime(2026, 12, 29, 18, 30, 0, tzinfo=datetime.timezone.utc)
+    ts_alerted = datetime.datetime(2026, 12, 25, 9, 15, 0, tzinfo=datetime.timezone.utc)
+    ts_created = datetime.datetime(2026, 11, 1, 0, 0, 0, tzinfo=datetime.timezone.utc)
+    ts_updated = datetime.datetime(2026, 12, 28, 6, 45, 0, tzinfo=datetime.timezone.utc)
+
+    raw_pkg = {
+        "shard_index": 0,
+        "total_shards": 1,
+        "all_active_destinations": [
+            {
+                "id": 1,
+                "name": "Roma",
+                "origin": "MEX",
+                "destination": "FCO",
+                "gl": "MX",
+                "gl_pool": "MX,IT",
+                "target_price": Dec("16500.75"),
+                "active_slot_count": 1,
+                "filter_config": {"max_stops": 1, "bags": [1]},
+                "created_at": ts_created,
+                "updated_at": ts_updated,
+            }
+        ],
+        "assigned_destinations": [],
+        "due_slots": [
+            {
+                "id": 501,
+                "destination_id": 1,
+                "destination_name": "Roma",
+                "origin": "MEX",
+                "destination_code": "FCO",
+                "outbound_date": datetime.date(2027, 5, 10),
+                "return_date": datetime.date(2027, 5, 24),
+                "target_price": Dec("16500.75"),
+                "historical_min_price": Dec("15999.25"),
+                "filter_config": {"max_stops": 1, "bags": [1]},
+                "last_checked_at": ts_checked,
+                "last_alerted_at": ts_alerted,
+                "created_at": ts_created,
+                "updated_at": ts_updated,
+            }
+        ],
+    }
+
+    with (
+        patch.object(runner_mod, "init_db"),
+        patch.object(runner_mod, "close_db_connection"),
+        patch.object(runner_mod, "fetch_shard_due_work_package", return_value=raw_pkg),
+    ):
+        plan = runner_mod.plan_dynamic_shards(
+            max_slots=100,
+            force_all=True,
+            plan_manifest_out=str(manifest_out),
+        )
+
+    assert plan["total_shards"] == 1
+    saved_manifest = json.loads(manifest_out.read_text(encoding="utf-8"))
+    assert "0" in saved_manifest["shard_work_packages"]
+
+    rehydrated = runner_mod._deserialize_work_package(saved_manifest["shard_work_packages"]["0"])
+    dest_rehydrated = rehydrated["assigned_destinations"][0]
+    slot_rehydrated = rehydrated["due_slots"][0]
+
+    assert isinstance(dest_rehydrated["target_price"], float)
+    assert dest_rehydrated["target_price"] == 16500.75
+    assert dest_rehydrated["created_at"] == ts_created
+    assert dest_rehydrated["updated_at"] == ts_updated
+    assert dest_rehydrated["filter_config"] == {"max_stops": 1, "bags": [1]}
+
+    assert slot_rehydrated["outbound_date"] == "2027-05-10"
+    assert slot_rehydrated["return_date"] == "2027-05-24"
+    assert isinstance(slot_rehydrated["historical_min_price"], float)
+    assert slot_rehydrated["historical_min_price"] == 15999.25
+    assert slot_rehydrated["last_checked_at"] == ts_checked
+    assert slot_rehydrated["last_checked_at"].tzinfo == datetime.timezone.utc
+    assert slot_rehydrated["last_alerted_at"] == ts_alerted
+    assert slot_rehydrated["created_at"] == ts_created
+    assert slot_rehydrated["updated_at"] == ts_updated
+
+
+def test_send_telegram_message_urllib_fallback_when_requests_missing(monkeypatch: Any) -> None:
+    import io
+    import urllib.error
+    import urllib.request
+    import src.alerts as alerts_mod
+
+    monkeypatch.setattr(alerts_mod, "requests", None)
+    monkeypatch.setattr(alerts_mod, "TELEGRAM_BOT_TOKEN", "test-token")
+    monkeypatch.setattr(alerts_mod, "TELEGRAM_CHAT_ID", "123456")
+
+    captured_payloads: list[dict[str, Any]] = []
+
+    class _FakeHttpResp:
+        status = 200
+
+        def getcode(self) -> int:
+            return 200
+
+        def read(self) -> bytes:
+            return b'{"ok":true}'
+
+        def close(self) -> None:
+            return None
+
+    def _urlopen_ok(req: Any, timeout: int = 15) -> _FakeHttpResp:
+        assert timeout == 15
+        captured_payloads.append(json.loads(req.data.decode("utf-8")))
+        return _FakeHttpResp()
+
+    with patch.object(urllib.request, "urlopen", side_effect=_urlopen_ok):
+        ok, detail = alerts_mod.send_telegram_message("<b>Oferta Madrid</b>")
+
+    assert ok is True
+    assert detail == "OK"
+    assert len(captured_payloads) == 1
+    assert captured_payloads[0]["parse_mode"] == "HTML"
+    assert captured_payloads[0]["text"] == "<b>Oferta Madrid</b>"
+
+    captured_payloads.clear()
+    call_idx = {"n": 0}
+
+    def _urlopen_html_400_then_ok(req: Any, timeout: int = 15) -> _FakeHttpResp:
+        assert timeout == 15
+        captured_payloads.append(json.loads(req.data.decode("utf-8")))
+        call_idx["n"] += 1
+        if call_idx["n"] == 1:
+            raise urllib.error.HTTPError(
+                req.full_url,
+                400,
+                "Bad Request",
+                None,
+                io.BytesIO(b'{"ok":false,"description":"Bad Request: cant parse entities"}'),
+            )
+        return _FakeHttpResp()
+
+    with patch.object(urllib.request, "urlopen", side_effect=_urlopen_html_400_then_ok):
+        ok_fb, detail_fb = alerts_mod.send_telegram_message("<b>Oferta &amp; Meta</b>")
+
+    assert ok_fb is True
+    assert detail_fb == "OK (Plain-text fallback)"
+    assert len(captured_payloads) == 2
+    assert captured_payloads[0].get("parse_mode") == "HTML"
+    assert "parse_mode" not in captured_payloads[1]
+    assert captured_payloads[1]["text"] == "Oferta & Meta"
+
+
+def test_workflow_zero_db_worker_shards_contract() -> None:
+    wf_path = ROOT_DIR / ".github" / "workflows" / "flight_tracker.yml"
+    raw_text = wf_path.read_text(encoding="utf-8")
+
+    try:
+        import yaml
+    except ImportError:
+        yaml = None
+
+    assert "--work-package-file plan_manifest.json" in raw_text
+    assert "--work-package-file missing_slots.json" in raw_text
+    assert "--results-out" in raw_text
+    assert "--results-dir results_scan" in raw_text
+    assert "--results-dir results_rescue" in raw_text
+    assert "results-scan-" in raw_text
+    assert "results-rescue-" in raw_text
+
+    if yaml is not None:
+        wf = yaml.safe_load(raw_text)
+        jobs = wf["jobs"]
+
+        scan_steps = jobs["scan-flight-matrix"]["steps"]
+        scan_runner_steps = [s for s in scan_steps if "python -m src.runner" in str(s.get("run", ""))]
+        assert len(scan_runner_steps) == 1
+        scan_env = scan_runner_steps[0].get("env") or {}
+        assert "DATABASE_URL" not in scan_env
+        assert "TELEGRAM_BOT_TOKEN" not in scan_env
+        assert "TELEGRAM_CHAT_ID" not in scan_env
+        assert "--work-package-file plan_manifest.json" in str(scan_runner_steps[0].get("run", ""))
+        assert "--results-out" in str(scan_runner_steps[0].get("run", ""))
+        assert any(
+            s.get("uses") == "actions/upload-artifact@v4"
+            and (s.get("with") or {}).get("name") == "results-scan-${{ matrix.shard }}"
+            and str(s.get("if", "")).strip() == "always()"
+            for s in scan_steps
+        )
+
+        rescue_steps = jobs["rescue-missing"]["steps"]
+        rescue_runner_steps = [s for s in rescue_steps if "python -m src.runner" in str(s.get("run", ""))]
+        assert len(rescue_runner_steps) == 1
+        rescue_env = rescue_runner_steps[0].get("env") or {}
+        assert "DATABASE_URL" not in rescue_env
+        assert "TELEGRAM_BOT_TOKEN" not in rescue_env
+        assert "TELEGRAM_CHAT_ID" not in rescue_env
+        assert "--work-package-file missing_slots.json" in str(rescue_runner_steps[0].get("run", ""))
+        assert "--results-out" in str(rescue_runner_steps[0].get("run", ""))
+        assert any(
+            s.get("uses") == "actions/upload-artifact@v4"
+            and (s.get("with") or {}).get("name") == "results-rescue-${{ matrix.rescue_shard }}"
+            and str(s.get("if", "")).strip() == "always()"
+            for s in rescue_steps
+        )
+
+        audit_steps = jobs["audit-missing"]["steps"]
+        assert any(
+            s.get("uses") == "actions/download-artifact@v4"
+            and (s.get("with") or {}).get("pattern") == "results-scan-*"
+            for s in audit_steps
+        )
+        audit_runner_steps = [s for s in audit_steps if "--audit-missing" in str(s.get("run", ""))]
+        assert len(audit_runner_steps) == 1
+        audit_env = audit_runner_steps[0].get("env") or {}
+        assert "DATABASE_URL" in audit_env
+        assert "TELEGRAM_BOT_TOKEN" in audit_env
+        assert "TELEGRAM_CHAT_ID" in audit_env
+        assert "--results-dir results_scan" in str(audit_runner_steps[0].get("run", ""))
+
+        verify_steps = jobs["verify-complete"]["steps"]
+        assert any(
+            s.get("uses") == "actions/download-artifact@v4"
+            and (s.get("with") or {}).get("pattern") == "results-rescue-*"
+            for s in verify_steps
+        )
+        verify_runner_steps = [s for s in verify_steps if "--audit-missing" in str(s.get("run", ""))]
+        assert len(verify_runner_steps) == 1
+        verify_env = verify_runner_steps[0].get("env") or {}
+        assert "DATABASE_URL" in verify_env
+        assert "TELEGRAM_BOT_TOKEN" in verify_env
+        assert "TELEGRAM_CHAT_ID" in verify_env
+        assert "--results-dir results_rescue" in str(verify_runner_steps[0].get("run", ""))
+
+
+
 
 
 

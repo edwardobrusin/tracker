@@ -19,8 +19,11 @@ Features:
 from __future__ import annotations
 
 import html
+import json
 import logging
 import re
+import urllib.error
+import urllib.request
 from typing import TYPE_CHECKING, Any, Optional
 
 if TYPE_CHECKING:
@@ -337,17 +340,53 @@ def format_consolidated_destination_digest(
     return "\n".join(lines)
 
 
+def _post_telegram_urllib(api_url: str, payload: dict[str, Any]) -> tuple[int, str]:
+    raw_body = json.dumps(payload).encode("utf-8")
+    req = urllib.request.Request(
+        api_url,
+        data=raw_body,
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    try:
+        resp = urllib.request.urlopen(req, timeout=15)
+        try:
+            status_code = int(getattr(resp, "status", None) or resp.getcode() or 200)
+            raw_resp = resp.read()
+            resp_text = (
+                raw_resp.decode("utf-8", errors="replace")
+                if isinstance(raw_resp, (bytes, bytearray))
+                else str(raw_resp or "")
+            )
+            return status_code, resp_text
+        finally:
+            close_fn = getattr(resp, "close", None)
+            if callable(close_fn):
+                close_fn()
+    except urllib.error.HTTPError as http_err:
+        err_text = ""
+        try:
+            raw_err = http_err.read()
+            err_text = (
+                raw_err.decode("utf-8", errors="replace")
+                if isinstance(raw_err, (bytes, bytearray))
+                else str(raw_err or "")
+            )
+        except Exception:
+            err_text = str(http_err)
+        finally:
+            close_err = getattr(http_err, "close", None)
+            if callable(close_err):
+                close_err()
+        return int(http_err.code), err_text
+
+
 def send_telegram_message(html_text: str) -> tuple[bool, str]:
     """
     Dispatch an HTML-formatted message (`parse_mode="HTML"`) via the Telegram Bot HTTP API.
     """
     if not TELEGRAM_BOT_TOKEN or not TELEGRAM_CHAT_ID:
         msg = "TELEGRAM_BOT_TOKEN or TELEGRAM_CHAT_ID is not configured."
-        logger.warning(msg)
-        return False, msg
-
-    if requests is None:
-        msg = "The 'requests' module is not installed."
         logger.warning(msg)
         return False, msg
 
@@ -363,15 +402,21 @@ def send_telegram_message(html_text: str) -> tuple[bool, str]:
     }
 
     try:
-        resp = requests.post(api_url, json=payload, timeout=15)
-        if resp.status_code == 200:
+        if requests is not None:
+            resp = requests.post(api_url, json=payload, timeout=15)
+            status_code = int(resp.status_code)
+            resp_text = str(resp.text or "")
+        else:
+            status_code, resp_text = _post_telegram_urllib(api_url, payload)
+
+        if status_code == 200:
             logger.info("Successfully delivered Consolidated Telegram Digest Alert.")
             return True, "OK"
 
         logger.warning(
             "Telegram HTML send returned HTTP %d (%s); retrying plain text fallback.",
-            resp.status_code,
-            resp.text[:150],
+            status_code,
+            resp_text[:150],
         )
         plain_text = html.unescape(re.sub(r"<[^>]+>", "", html_text))
         payload_plain = {
@@ -379,10 +424,19 @@ def send_telegram_message(html_text: str) -> tuple[bool, str]:
             "text": plain_text,
             "disable_web_page_preview": True,
         }
-        resp_fallback = requests.post(api_url, json=payload_plain, timeout=15)
-        if resp_fallback.status_code == 200:
+        if requests is not None:
+            resp_fallback = requests.post(api_url, json=payload_plain, timeout=15)
+            fb_status = int(resp_fallback.status_code)
+            fb_text = str(resp_fallback.text or "")
+        else:
+            fb_status, fb_text = _post_telegram_urllib(api_url, payload_plain)
+
+        if fb_status == 200:
             return True, "OK (Plain-text fallback)"
-        return False, f"HTTP {resp_fallback.status_code}: {resp_fallback.text[:200]}"
+        return False, f"HTTP {fb_status}: {fb_text[:200]}"
+    except urllib.error.URLError as url_exc:
+        logger.error("Telegram API request failed: %s", url_exc)
+        return False, str(url_exc)
     except Exception as exc:
         logger.error("Telegram API request failed: %s", exc)
         return False, str(exc)

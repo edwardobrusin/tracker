@@ -148,11 +148,14 @@ jobs:
             sudo warp-cli --accept-tos disconnect || true
           fi
 
+      - name: Download Plan Manifest
+        uses: actions/download-artifact@v4
+        with:
+          name: plan-manifest
+          path: .
+
       - name: Execute Shard ${{ matrix.shard }}/${{ needs.plan-shards.outputs.total_shards }} Multi-GL RAM-Buffered Scanner
         env:
-          DATABASE_URL: ${{ secrets.DATABASE_URL }}
-          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
-          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
           SOCKS5_PROXY: socks5://127.0.0.1:40000
           HEADLESS_MODE: 'false'
         run: |
@@ -161,7 +164,16 @@ jobs:
           if [ "${{ inputs.force_all }}" = "true" ]; then
             FORCE_FLAG="--force-all"
           fi
-          xvfb-run --auto-servernum --server-args="-screen 0 1920x1080x24" python -m src.runner --shard-index ${{ matrix.shard }} --total-shards ${{ needs.plan-shards.outputs.total_shards }} --max-slots $MAX_SLOTS --soft-budget-seconds 2100 --diagnostics-out "diag_scan_${{ matrix.shard }}.json" $FORCE_FLAG
+          xvfb-run --auto-servernum --server-args="-screen 0 1920x1080x24" python -m src.runner --work-package-file plan_manifest.json --shard-index ${{ matrix.shard }} --total-shards ${{ needs.plan-shards.outputs.total_shards }} --max-slots $MAX_SLOTS --soft-budget-seconds 2100 --results-out "results_scan_${{ matrix.shard }}.json" --diagnostics-out "diag_scan_${{ matrix.shard }}.json" $FORCE_FLAG
+
+      - name: Upload scan shard results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: results-scan-${{ matrix.shard }}
+          path: results_scan_${{ matrix.shard }}.json
+          retention-days: 1
+          if-no-files-found: ignore
 
       - name: Upload scan shard diagnostics
         if: ${{ always() && !cancelled() }}
@@ -203,12 +215,22 @@ jobs:
           name: plan-manifest
           path: .
 
+      - name: Download scan shard results
+        uses: actions/download-artifact@v4
+        continue-on-error: true
+        with:
+          pattern: results-scan-*
+          path: results_scan
+          merge-multiple: true
+
       - name: Audit Missing Slots Against Snapshots
         id: audit
         env:
           DATABASE_URL: ${{ secrets.DATABASE_URL }}
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
         run: |
-          python -m src.runner --audit-missing --plan-manifest plan_manifest.json --missing-out missing_slots.json --max-slots-per-rescue-shard 10 --max-rescue-shards 4
+          python -m src.runner --audit-missing --plan-manifest plan_manifest.json --results-dir results_scan --missing-out missing_slots.json --max-slots-per-rescue-shard 10 --max-rescue-shards 4
 
       - name: Upload Missing Slots Manifest
         if: ${{ steps.audit.outputs.missing_count != '0' }}
@@ -333,13 +355,19 @@ jobs:
 
       - name: Execute Rescue Shard ${{ matrix.rescue_shard }}/${{ needs.audit-missing.outputs.rescue_shards }}
         env:
-          DATABASE_URL: ${{ secrets.DATABASE_URL }}
-          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
-          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
           SOCKS5_PROXY: socks5://127.0.0.1:40000
           HEADLESS_MODE: 'false'
         run: |
-          xvfb-run --auto-servernum --server-args="-screen 0 1920x1080x24" python -m src.runner --slot-ids-file missing_slots.json --rescue-shard-index ${{ matrix.rescue_shard }} --max-slots 500 --force-all --soft-budget-seconds 1200 --diagnostics-out "diag_rescue_${{ matrix.rescue_shard }}.json"
+          xvfb-run --auto-servernum --server-args="-screen 0 1920x1080x24" python -m src.runner --work-package-file missing_slots.json --slot-ids-file missing_slots.json --rescue-shard-index ${{ matrix.rescue_shard }} --max-slots 500 --force-all --soft-budget-seconds 1200 --results-out "results_rescue_${{ matrix.rescue_shard }}.json" --diagnostics-out "diag_rescue_${{ matrix.rescue_shard }}.json"
+
+      - name: Upload rescue shard results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: results-rescue-${{ matrix.rescue_shard }}
+          path: results_rescue_${{ matrix.rescue_shard }}.json
+          retention-days: 1
+          if-no-files-found: ignore
 
       - name: Upload rescue shard diagnostics
         if: ${{ always() && !cancelled() }}
@@ -384,11 +412,21 @@ jobs:
           name: missing-slots
           path: .
 
+      - name: Download rescue shard results
+        uses: actions/download-artifact@v4
+        continue-on-error: true
+        with:
+          pattern: results-rescue-*
+          path: results_rescue
+          merge-multiple: true
+
       - name: Verify 100% Slot Completion
         env:
           DATABASE_URL: ${{ secrets.DATABASE_URL }}
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
         run: |
-          python -m src.runner --audit-missing --plan-manifest plan_manifest.json --missing-out final_missing.json --fail-if-missing
+          python -m src.runner --audit-missing --plan-manifest plan_manifest.json --results-dir results_rescue --missing-out final_missing.json --fail-if-missing
 
       - name: Download all shard diagnostics
         if: ${{ always() && !cancelled() }}

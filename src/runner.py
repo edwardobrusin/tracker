@@ -24,6 +24,7 @@ from __future__ import annotations
 import argparse
 import collections
 import datetime
+from decimal import Decimal
 import json
 import logging
 import math
@@ -32,6 +33,7 @@ from pathlib import Path
 import random
 import signal
 import sys
+import tempfile
 import threading
 import time
 from typing import Any, Callable, Optional, Sequence
@@ -64,6 +66,7 @@ from src.db import (
     fetch_shard_due_work_package,
     flush_shard_results_batch,
     init_db,
+    partition_destinations_into_shards,
     record_alerts_batch,
 )
 from src.scraper import (
@@ -337,6 +340,196 @@ class ProxyCircuitBreaker:
         return [p for p in proxies if self.is_available(p)]
 
 
+_TIMESTAMP_FIELDS: frozenset[str] = frozenset(
+    {
+        "last_checked_at",
+        "last_alerted_at",
+        "created_at",
+        "updated_at",
+        "scraped_at",
+        "batch_started_at",
+    }
+)
+
+
+def _serialize_for_json(obj: Any) -> Any:
+    if isinstance(obj, datetime.datetime):
+        if obj.tzinfo is None:
+            return obj.replace(tzinfo=datetime.timezone.utc).isoformat()
+        return obj.astimezone(datetime.timezone.utc).isoformat()
+    if isinstance(obj, datetime.date):
+        return obj.strftime("%Y-%m-%d")
+    if isinstance(obj, Decimal):
+        return float(obj)
+    if isinstance(obj, dict):
+        return {str(k): _serialize_for_json(v) for k, v in obj.items()}
+    if isinstance(obj, (list, tuple, set)):
+        return [_serialize_for_json(v) for v in obj]
+    return obj
+
+
+def _parse_iso_datetime(value: Any) -> Any:
+    if value is None:
+        return None
+    if isinstance(value, datetime.datetime):
+        if value.tzinfo is None:
+            return value.replace(tzinfo=datetime.timezone.utc)
+        return value.astimezone(datetime.timezone.utc)
+    if isinstance(value, str):
+        clean = value.strip()
+        if not clean:
+            return None
+        parsed = datetime.datetime.fromisoformat(clean.replace("Z", "+00:00"))
+        if parsed.tzinfo is None:
+            return parsed.replace(tzinfo=datetime.timezone.utc)
+        return parsed.astimezone(datetime.timezone.utc)
+    return value
+
+
+def _rehydrate_timestamps(value: Any) -> Any:
+    if isinstance(value, dict):
+        hydrated: dict[str, Any] = {}
+        for k, v in value.items():
+            key_str = str(k)
+            if key_str in _TIMESTAMP_FIELDS and v is not None:
+                hydrated[key_str] = _parse_iso_datetime(v)
+            elif isinstance(v, (dict, list)):
+                hydrated[key_str] = _rehydrate_timestamps(v)
+            else:
+                hydrated[key_str] = v
+        return hydrated
+    if isinstance(value, list):
+        return [_rehydrate_timestamps(item) for item in value]
+    return value
+
+
+def _deserialize_work_package(raw_pkg: dict[str, Any]) -> dict[str, Any]:
+    hydrated = _rehydrate_timestamps(dict(raw_pkg))
+    if "shard_index" in hydrated and hydrated["shard_index"] is not None:
+        hydrated["shard_index"] = int(hydrated["shard_index"])
+    if "total_shards" in hydrated and hydrated["total_shards"] is not None:
+        hydrated["total_shards"] = int(hydrated["total_shards"])
+    hydrated.setdefault("all_active_destinations", [])
+    hydrated.setdefault("assigned_destinations", [])
+    hydrated.setdefault("due_slots", [])
+    return hydrated
+
+
+def _deserialize_results_payload(raw_payload: dict[str, Any]) -> dict[str, Any]:
+    raw_dest_meta = raw_payload.get("dest_meta_map") or {}
+    raw_slot_meta = raw_payload.get("slot_meta_by_id") or {}
+    dest_meta_map = {
+        int(k): _rehydrate_timestamps(v)
+        for k, v in raw_dest_meta.items()
+    }
+    slot_meta_by_id = {
+        int(k): _rehydrate_timestamps(v)
+        for k, v in raw_slot_meta.items()
+    }
+    ram_results = [_rehydrate_timestamps(item) for item in (raw_payload.get("ram_results") or [])]
+    ram_failed_slot_ids = [int(sid) for sid in (raw_payload.get("ram_failed_slot_ids") or [])]
+    return {
+        "schema_version": int(raw_payload.get("schema_version", 1)),
+        "shard_index": int(raw_payload.get("shard_index", 0)),
+        "batch_started_at": _parse_iso_datetime(raw_payload.get("batch_started_at")),
+        "ram_results": ram_results,
+        "ram_failed_slot_ids": ram_failed_slot_ids,
+        "dest_meta_map": dest_meta_map,
+        "slot_meta_by_id": slot_meta_by_id,
+    }
+
+
+def _write_json_atomic(output_path: str, payload: Any) -> None:
+    abs_path = os.path.abspath(output_path)
+    parent_dir = os.path.dirname(abs_path)
+    if parent_dir:
+        os.makedirs(parent_dir, exist_ok=True)
+    fd, tmp_path = tempfile.mkstemp(prefix=".tmp_fp_", suffix=".json", dir=parent_dir or None)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            json.dump(_serialize_for_json(payload), fh, separators=(",", ":"))
+        os.replace(tmp_path, abs_path)
+    except Exception:
+        try:
+            if os.path.exists(tmp_path):
+                os.unlink(tmp_path)
+        except OSError:
+            pass
+        raise
+
+
+def _dispatch_consolidated_alerts(
+    ram_results: Sequence[dict[str, Any]],
+    dest_meta_map: dict[int, dict[str, Any]],
+    slot_meta_by_id: dict[int, dict[str, Any]],
+    stale_slot_ids: Optional[set[int]] = None,
+    detailed_by_slot_id: Optional[dict[int, dict[str, Any]]] = None,
+) -> tuple[int, list[dict[str, Any]]]:
+    stale_ids = stale_slot_ids or set()
+    results_by_dest: dict[int, list[dict[str, Any]]] = collections.OrderedDict()
+    for item in ram_results:
+        s_id = int(item["date_slot_id"])
+        d_id = int(item["destination_id"])
+        if s_id in stale_ids:
+            continue
+        if d_id not in dest_meta_map or s_id not in slot_meta_by_id:
+            continue
+        results_by_dest.setdefault(d_id, []).append(item)
+
+    alerts_sent = 0
+    sent_alert_batches: list[dict[str, Any]] = []
+    for d_id, dest_ram_items in results_by_dest.items():
+        dest_meta = dest_meta_map[d_id]
+        triggered_for_dest: list[dict[str, Any]] = []
+
+        for item in dest_ram_items:
+            s_id = int(item["date_slot_id"])
+            slot_meta = slot_meta_by_id[s_id]
+            baseline_stats = {
+                "historical_min_price": slot_meta.get("historical_min_price"),
+                "last_alerted_at": slot_meta.get("last_alerted_at"),
+                "last_alerted_price": slot_meta.get("last_alerted_price"),
+                "prev_effective_price": slot_meta.get("prev_effective_price"),
+                "last_atl_alerted_price": slot_meta.get("last_atl_alerted_price"),
+            }
+            trig = evaluate_slot_alert_triggers(
+                slot_meta=slot_meta,
+                scrape_result=item["scrape_dict"],
+                snapshot_stats=baseline_stats,
+            )
+            if trig is not None:
+                triggered_for_dest.append(trig)
+                if detailed_by_slot_id is not None and s_id in detailed_by_slot_id:
+                    detailed_by_slot_id[s_id]["triggered_alert"] = True
+
+        eligible_slots = [s for s in triggered_for_dest if not _is_slot_future_release(s)]
+        if eligible_slots:
+            msg_html = format_consolidated_destination_digest(
+                destination_meta=dest_meta,
+                triggered_slots=eligible_slots,
+                is_test=False,
+            )
+            if msg_html:
+                sent_ok, status_detail = send_telegram_message(msg_html)
+                if sent_ok:
+                    alerts_sent += 1
+                    sent_alert_batches.append(
+                        {
+                            "destination_id": d_id,
+                            "triggered_slots": eligible_slots,
+                            "message_preview": msg_html,
+                        }
+                    )
+                else:
+                    logger.error(
+                        "Failed to send Telegram digest for destination_id=%d: %s",
+                        d_id,
+                        status_detail,
+                    )
+
+    return alerts_sent, sent_alert_batches
+
+
 def run_sharded_dispatcher(
     max_slots: int = MAX_SLOTS_PER_RUN,
     force_all: bool = False,
@@ -350,6 +543,8 @@ def run_sharded_dispatcher(
     soft_budget_seconds: int = DEFAULT_SOFT_BUDGET_SECONDS,
     max_consecutive_dest_failures: int = MAX_CONSECUTIVE_DEST_FAILURES,
     batch_started_at_override: Optional[datetime.datetime] = None,
+    work_package_override: Optional[dict[str, Any]] = None,
+    results_out_path: Optional[str] = None,
 ) -> dict[str, Any]:
     """
     Execute a 3-phase RAM-buffered Multi-GL scraping batch across due `date_slots`
@@ -357,9 +552,6 @@ def run_sharded_dispatcher(
     """
     start_time = time.perf_counter()
 
-    # ==========================================================================
-    # PHASE 1: SINGLE READ & IMMEDIATE DISCONNECT (~1s)
-    # ==========================================================================
     if batch_started_at_override is not None:
         if batch_started_at_override.tzinfo is None:
             batch_started_at = batch_started_at_override.replace(tzinfo=datetime.timezone.utc)
@@ -367,34 +559,61 @@ def run_sharded_dispatcher(
             batch_started_at = batch_started_at_override.astimezone(datetime.timezone.utc)
     else:
         batch_started_at = datetime.datetime.now(datetime.timezone.utc)
-    init_db()
-    work_pkg = fetch_shard_due_work_package(
-        shard_index=shard_index,
-        total_shards=total_shards,
-        force_all=force_all,
-        max_slots=max_slots,
-        due_grace_minutes=DUE_GRACE_MINUTES,
-        destination_id=destination_id,
-        slot_id=slot_id,
-        slot_ids=slot_ids,
-    )
-    close_db_connection()
+
+    if work_package_override is not None:
+        work_pkg = _deserialize_work_package(work_package_override)
+    else:
+        init_db()
+        work_pkg = fetch_shard_due_work_package(
+            shard_index=shard_index,
+            total_shards=total_shards,
+            force_all=force_all,
+            max_slots=max_slots,
+            due_grace_minutes=DUE_GRACE_MINUTES,
+            destination_id=destination_id,
+            slot_id=slot_id,
+            slot_ids=slot_ids,
+        )
+        close_db_connection()
 
     due_slots: list[dict[str, Any]] = work_pkg["due_slots"]
     assigned_dests: list[dict[str, Any]] = work_pkg.get("assigned_destinations") or []
     assigned_weight = round(sum(estimate_destination_shard_weight(d) for d in assigned_dests), 2)
     total_due = len(due_slots)
-    logger.info(
-        "[NEON_SLEEP] Disconnected DB before scraping phase (%d due slots, %d dests, weight=%.2f in RAM | shard=%d/%d).",
-        total_due,
-        len(assigned_dests),
-        assigned_weight,
-        shard_index,
-        total_shards,
-    )
+    if work_package_override is not None:
+        logger.info(
+            "[ZERO_DB] Loaded pre-packaged work in RAM without DB connection (%d due slots, %d dests, weight=%.2f | shard=%d/%d).",
+            total_due,
+            len(assigned_dests),
+            assigned_weight,
+            shard_index,
+            total_shards,
+        )
+    else:
+        logger.info(
+            "[NEON_SLEEP] Disconnected DB before scraping phase (%d due slots, %d dests, weight=%.2f in RAM | shard=%d/%d).",
+            total_due,
+            len(assigned_dests),
+            assigned_weight,
+            shard_index,
+            total_shards,
+        )
 
     if total_due == 0:
         logger.info("No date_slots are currently due for checking in shard %d/%d.", shard_index, total_shards)
+        if results_out_path is not None and not dry_run:
+            _write_json_atomic(
+                results_out_path,
+                {
+                    "schema_version": 1,
+                    "shard_index": int(work_pkg.get("shard_index", shard_index)),
+                    "batch_started_at": batch_started_at.isoformat(),
+                    "ram_results": [],
+                    "ram_failed_slot_ids": [],
+                    "dest_meta_map": {},
+                    "slot_meta_by_id": {},
+                },
+            )
         return {
             "shard_index": shard_index,
             "total_shards": total_shards,
@@ -1135,96 +1354,70 @@ def run_sharded_dispatcher(
         if session is not None:
             session.close()
 
-        # ======================================================================
-        # PHASE 3: ATOMIC BATCH FLUSH + CONSOLIDATED ALERTS + CLOSE (~2s)
-        # ======================================================================
-        try:
-            if not dry_run and (ram_results or ram_failed_slot_ids):
-                flush_stats = flush_shard_results_batch(
-                    ram_results=ram_results,
-                    batch_started_at=batch_started_at,
-                    failed_slot_ids=ram_failed_slot_ids,
-                )
-                skipped_stale = int(flush_stats.get("skipped_stale", 0) or 0)
-                stale_slot_ids = {int(sid) for sid in (flush_stats.get("stale_slot_ids") or [])}
-                if skipped_stale > 0:
-                    logger.info(
-                        "[NEON_FLUSH] Batch flushed: snapshots=%d, slots_updated=%d, failed_touched=%d, skipped_stale=%d",
-                        flush_stats["snapshots_inserted"],
-                        flush_stats["slots_updated"],
-                        flush_stats["failed_touched"],
-                        skipped_stale,
+        if results_out_path is not None:
+            if not dry_run:
+                present_dest_ids = {int(item["destination_id"]) for item in ram_results}
+                present_slot_ids = {int(item["date_slot_id"]) for item in ram_results}
+                filtered_dest_meta = {
+                    str(d_id): dest_meta_map[d_id]
+                    for d_id in sorted(present_dest_ids)
+                    if d_id in dest_meta_map
+                }
+                filtered_slot_meta = {
+                    str(s_id): slot_meta_by_id[s_id]
+                    for s_id in sorted(present_slot_ids)
+                    if s_id in slot_meta_by_id
+                }
+                results_payload = {
+                    "schema_version": 1,
+                    "shard_index": int(work_pkg.get("shard_index", shard_index)),
+                    "batch_started_at": batch_started_at.isoformat(),
+                    "ram_results": ram_results,
+                    "ram_failed_slot_ids": [int(sid) for sid in ram_failed_slot_ids],
+                    "dest_meta_map": filtered_dest_meta,
+                    "slot_meta_by_id": filtered_slot_meta,
+                }
+                _write_json_atomic(results_out_path, results_payload)
+        else:
+            try:
+                if not dry_run and (ram_results or ram_failed_slot_ids):
+                    flush_stats = flush_shard_results_batch(
+                        ram_results=ram_results,
+                        batch_started_at=batch_started_at,
+                        failed_slot_ids=ram_failed_slot_ids,
                     )
-                else:
-                    logger.info(
-                        "[NEON_FLUSH] Batch flushed: snapshots=%d, slots_updated=%d, failed_touched=%d",
-                        flush_stats["snapshots_inserted"],
-                        flush_stats["slots_updated"],
-                        flush_stats["failed_touched"],
+                    skipped_stale = int(flush_stats.get("skipped_stale", 0) or 0)
+                    stale_slot_ids = {int(sid) for sid in (flush_stats.get("stale_slot_ids") or [])}
+                    if skipped_stale > 0:
+                        logger.info(
+                            "[NEON_FLUSH] Batch flushed: snapshots=%d, slots_updated=%d, failed_touched=%d, skipped_stale=%d",
+                            flush_stats["snapshots_inserted"],
+                            flush_stats["slots_updated"],
+                            flush_stats["failed_touched"],
+                            skipped_stale,
+                        )
+                    else:
+                        logger.info(
+                            "[NEON_FLUSH] Batch flushed: snapshots=%d, slots_updated=%d, failed_touched=%d",
+                            flush_stats["snapshots_inserted"],
+                            flush_stats["slots_updated"],
+                            flush_stats["failed_touched"],
+                        )
+
+                    close_db_connection()
+
+                    alerts_sent, sent_alert_batches = _dispatch_consolidated_alerts(
+                        ram_results=ram_results,
+                        dest_meta_map=dest_meta_map,
+                        slot_meta_by_id=slot_meta_by_id,
+                        stale_slot_ids=stale_slot_ids,
+                        detailed_by_slot_id=detailed_by_slot_id,
                     )
 
+                    if sent_alert_batches:
+                        record_alerts_batch(sent_alert_batches)
+            finally:
                 close_db_connection()
-
-                results_by_dest: dict[int, list[dict[str, Any]]] = collections.OrderedDict()
-                for item in ram_results:
-                    if int(item["date_slot_id"]) in stale_slot_ids:
-                        continue
-                    results_by_dest.setdefault(int(item["destination_id"]), []).append(item)
-
-                sent_alert_batches: list[dict[str, Any]] = []
-                for d_id, dest_ram_items in results_by_dest.items():
-                    dest_meta = dest_meta_map[d_id]
-                    triggered_for_dest: list[dict[str, Any]] = []
-
-                    for item in dest_ram_items:
-                        s_id = int(item["date_slot_id"])
-                        slot_meta = slot_meta_by_id[s_id]
-                        baseline_stats = {
-                            "historical_min_price": slot_meta.get("historical_min_price"),
-                            "last_alerted_at": slot_meta.get("last_alerted_at"),
-                            "last_alerted_price": slot_meta.get("last_alerted_price"),
-                            "prev_effective_price": slot_meta.get("prev_effective_price"),
-                            "last_atl_alerted_price": slot_meta.get("last_atl_alerted_price"),
-                        }
-                        trig = evaluate_slot_alert_triggers(
-                            slot_meta=slot_meta,
-                            scrape_result=item["scrape_dict"],
-                            snapshot_stats=baseline_stats,
-                        )
-                        if trig is not None:
-                            triggered_for_dest.append(trig)
-                            if s_id in detailed_by_slot_id:
-                                detailed_by_slot_id[s_id]["triggered_alert"] = True
-
-                    eligible_slots = [s for s in triggered_for_dest if not _is_slot_future_release(s)]
-                    if eligible_slots:
-                        msg_html = format_consolidated_destination_digest(
-                            destination_meta=dest_meta,
-                            triggered_slots=eligible_slots,
-                            is_test=False,
-                        )
-                        if msg_html:
-                            sent_ok, status_detail = send_telegram_message(msg_html)
-                            if sent_ok:
-                                alerts_sent += 1
-                                sent_alert_batches.append(
-                                    {
-                                        "destination_id": d_id,
-                                        "triggered_slots": eligible_slots,
-                                        "message_preview": msg_html,
-                                    }
-                                )
-                            else:
-                                logger.error(
-                                    "Failed to send Telegram digest for destination_id=%d: %s",
-                                    d_id,
-                                    status_detail,
-                                )
-
-                if sent_alert_batches:
-                    record_alerts_batch(sent_alert_batches)
-        finally:
-            close_db_connection()
 
     elapsed = round(time.perf_counter() - start_time, 2)
     telemetry_dict = {f"{tier}:{ch}": cnt for (tier, ch), cnt in sorted(tier_telemetry.items())}
@@ -1432,6 +1625,7 @@ def plan_dynamic_shards(
     )
     close_db_connection()
 
+    all_active_destinations = work_pkg.get("all_active_destinations") or []
     due_slots = work_pkg.get("due_slots") or []
     sorted_due_slots = sorted(
         due_slots,
@@ -1445,7 +1639,7 @@ def plan_dynamic_shards(
 
     destinations_with_slots = [
         (dest, slots_by_dest.get(int(dest["id"]), []))
-        for dest in (work_pkg.get("all_active_destinations") or [])
+        for dest in all_active_destinations
     ]
     plan = compute_dynamic_shard_plan(
         destinations_with_slots,
@@ -1459,18 +1653,41 @@ def plan_dynamic_shards(
         write_shard_plan_github_output(plan, output_path)
 
     if plan_manifest_out:
-        manifest_dir = os.path.dirname(os.path.abspath(plan_manifest_out))
-        if manifest_dir:
-            os.makedirs(manifest_dir, exist_ok=True)
+        total_shards = int(plan["total_shards"])
+        shard_work_packages: dict[str, dict[str, Any]] = {}
+        if total_shards > 0:
+            if slot_id is not None or destination_id is not None:
+                dest_buckets = [list(all_active_destinations)] + [
+                    [] for _ in range(max(0, total_shards - 1))
+                ]
+            else:
+                dest_buckets = partition_destinations_into_shards(
+                    all_active_destinations,
+                    total_shards=total_shards,
+                )
+            for idx in range(total_shards):
+                assigned_dests = dest_buckets[idx]
+                assigned_ids = {int(d["id"]) for d in assigned_dests}
+                shard_due_slots = [
+                    s for s in due_slots if int(s["destination_id"]) in assigned_ids
+                ][: int(max_slots)]
+                shard_work_packages[str(idx)] = {
+                    "shard_index": idx,
+                    "total_shards": total_shards,
+                    "all_active_destinations": all_active_destinations,
+                    "assigned_destinations": assigned_dests,
+                    "due_slots": shard_due_slots,
+                }
         manifest_payload = {
             "plan_started_at": plan_started_at.isoformat(),
+            "total_shards": total_shards,
             "total_due_slots": plan["total_due_slots"],
             "planned_slot_ids": planned_slot_ids,
             "force_all": bool(force_all),
             "max_slots": int(max_slots),
+            "shard_work_packages": shard_work_packages,
         }
-        with open(plan_manifest_out, "w", encoding="utf-8") as fh:
-            json.dump(manifest_payload, fh, separators=(",", ":"))
+        _write_json_atomic(plan_manifest_out, manifest_payload)
 
     logger.info(
         "[SHARD_PLAN] total_shards=%d | active_dests=%d | due_slots=%d | total_weight=%.2f",
@@ -1489,10 +1706,12 @@ def audit_missing_slots(
     max_slots_per_rescue_shard: int = 10,
     max_rescue_shards: int = 4,
     github_output: str = "",
+    results_dir: Optional[str] = None,
 ) -> dict[str, Any]:
     """
     Compare `planned_slot_ids` in `plan_manifest_path` against `price_snapshots`
-    since `plan_started_at`, build a rescue shard plan, and emit outputs/JSON.
+    since `plan_started_at`, optionally flush deferred shard results + alerts in a
+    single Neon window, build a rescue shard plan, and emit outputs/JSON.
     """
     with open(plan_manifest_path, "r", encoding="utf-8") as fh:
         manifest = json.load(fh)
@@ -1500,26 +1719,160 @@ def audit_missing_slots(
     planned_slot_ids = [int(x) for x in (manifest.get("planned_slot_ids") or [])]
     plan_started_at = str(manifest.get("plan_started_at") or "")
 
-    init_db()
-    missing_rows = fetch_missing_slots_since(planned_slot_ids, plan_started_at)
-    close_db_connection()
+    centralized_mode = bool(results_dir and str(results_dir).strip())
+    merged_results: list[dict[str, Any]] = []
+    merged_failed_ids: list[int] = []
+    merged_dest_meta: dict[int, dict[str, Any]] = {}
+    merged_slot_meta: dict[int, dict[str, Any]] = {}
 
-    missing_slot_ids = [sid for sid, _ in missing_rows]
-    slot_destination_map = {sid: did for sid, did in missing_rows if did > 0}
-    rescue_plan = build_rescue_plan(
-        missing_slot_ids,
-        max_slots_per_shard=max_slots_per_rescue_shard,
-        max_rescue_shards=max_rescue_shards,
-        slot_destination_map=slot_destination_map,
-    )
-    result = {
-        "plan_started_at": plan_started_at,
-        "missing_count": rescue_plan["missing_count"],
-        "missing_slot_ids": missing_slot_ids,
-        "rescue_shards": rescue_plan["rescue_shards"],
-        "rescue_matrix": rescue_plan["rescue_matrix"],
-        "shards": rescue_plan["shards"],
-    }
+    if centralized_mode and results_dir is not None:
+        res_path = Path(results_dir)
+        json_files = sorted(res_path.glob("*.json")) if res_path.is_dir() else []
+        results_by_slot_id: collections.OrderedDict[int, dict[str, Any]] = collections.OrderedDict()
+        raw_failed_candidates: list[int] = []
+
+        for jf in json_files:
+            try:
+                raw_data = json.loads(jf.read_text(encoding="utf-8"))
+            except Exception as read_exc:
+                logger.warning("[RESCUE_AUDIT] Skipping unreadable results file %s: %s", jf.name, read_exc)
+                continue
+            if not isinstance(raw_data, dict):
+                logger.warning("[RESCUE_AUDIT] Skipping invalid results payload in %s", jf.name)
+                continue
+            parsed = _deserialize_results_payload(raw_data)
+            merged_dest_meta.update(parsed["dest_meta_map"])
+            merged_slot_meta.update(parsed["slot_meta_by_id"])
+            for item in parsed["ram_results"]:
+                s_id = int(item["date_slot_id"])
+                if s_id in results_by_slot_id:
+                    prev_ts = results_by_slot_id[s_id].get("scraped_at")
+                    curr_ts = item.get("scraped_at")
+                    if (
+                        isinstance(curr_ts, datetime.datetime)
+                        and isinstance(prev_ts, datetime.datetime)
+                        and curr_ts >= prev_ts
+                    ):
+                        results_by_slot_id[s_id] = item
+                else:
+                    results_by_slot_id[s_id] = item
+            raw_failed_candidates.extend(parsed["ram_failed_slot_ids"])
+
+        merged_results = list(results_by_slot_id.values())
+        succeeded_ids = set(results_by_slot_id.keys())
+        seen_failed: set[int] = set()
+        for sid in raw_failed_candidates:
+            sid_int = int(sid)
+            if sid_int not in succeeded_ids and sid_int not in seen_failed:
+                seen_failed.add(sid_int)
+                merged_failed_ids.append(sid_int)
+
+    stale_slot_ids: set[int] = set()
+    rescue_work_packages: Optional[dict[str, dict[str, Any]]] = None
+    db_open = False
+    try:
+        init_db()
+        db_open = True
+
+        if merged_results or merged_failed_ids:
+            batch_ts = _parse_iso_datetime(plan_started_at) or datetime.datetime.now(datetime.timezone.utc)
+            flush_stats = flush_shard_results_batch(
+                ram_results=merged_results,
+                batch_started_at=batch_ts,
+                failed_slot_ids=merged_failed_ids,
+            )
+            stale_slot_ids = {int(sid) for sid in (flush_stats.get("stale_slot_ids") or [])}
+            skipped_stale = int(flush_stats.get("skipped_stale", 0) or 0)
+            if skipped_stale > 0:
+                logger.info(
+                    "[NEON_FLUSH] Centralized batch flushed: snapshots=%d, slots_updated=%d, failed_touched=%d, skipped_stale=%d",
+                    flush_stats["snapshots_inserted"],
+                    flush_stats["slots_updated"],
+                    flush_stats["failed_touched"],
+                    skipped_stale,
+                )
+            else:
+                logger.info(
+                    "[NEON_FLUSH] Centralized batch flushed: snapshots=%d, slots_updated=%d, failed_touched=%d",
+                    flush_stats["snapshots_inserted"],
+                    flush_stats["slots_updated"],
+                    flush_stats["failed_touched"],
+                )
+
+        missing_rows = fetch_missing_slots_since(planned_slot_ids, plan_started_at)
+        missing_slot_ids = [sid for sid, _ in missing_rows]
+        slot_destination_map = {sid: did for sid, did in missing_rows if did > 0}
+        rescue_plan = build_rescue_plan(
+            missing_slot_ids,
+            max_slots_per_shard=max_slots_per_rescue_shard,
+            max_rescue_shards=max_rescue_shards,
+            slot_destination_map=slot_destination_map,
+        )
+
+        if centralized_mode and missing_out and missing_slot_ids:
+            full_rescue_pkg = fetch_shard_due_work_package(
+                shard_index=0,
+                total_shards=1,
+                force_all=True,
+                max_slots=max(500, len(missing_slot_ids)),
+                slot_ids=missing_slot_ids,
+            )
+            all_rescue_dests = full_rescue_pkg.get("all_active_destinations") or []
+            all_rescue_slots = full_rescue_pkg.get("due_slots") or []
+            dests_by_id = {int(d["id"]): d for d in all_rescue_dests}
+            total_rescue_shards = int(rescue_plan["rescue_shards"])
+            rescue_work_packages = {}
+            for shard_key, shard_sids in rescue_plan["shards"].items():
+                shard_sid_set = {int(sid) for sid in shard_sids}
+                shard_slots = [s for s in all_rescue_slots if int(s["id"]) in shard_sid_set]
+                shard_dest_ids: list[int] = []
+                seen_dids: set[int] = set()
+                for s_obj in shard_slots:
+                    d_id = int(s_obj["destination_id"])
+                    if d_id not in seen_dids:
+                        seen_dids.add(d_id)
+                        shard_dest_ids.append(d_id)
+                shard_dests = [dests_by_id[d_id] for d_id in shard_dest_ids if d_id in dests_by_id]
+                rescue_work_packages[str(shard_key)] = {
+                    "shard_index": int(shard_key),
+                    "total_shards": max(1, total_rescue_shards),
+                    "all_active_destinations": all_rescue_dests,
+                    "assigned_destinations": shard_dests,
+                    "due_slots": shard_slots,
+                }
+
+        result: dict[str, Any] = {
+            "plan_started_at": plan_started_at,
+            "missing_count": rescue_plan["missing_count"],
+            "missing_slot_ids": missing_slot_ids,
+            "rescue_shards": rescue_plan["rescue_shards"],
+            "rescue_matrix": rescue_plan["rescue_matrix"],
+            "shards": rescue_plan["shards"],
+        }
+        if rescue_work_packages is not None:
+            result["rescue_work_packages"] = _serialize_for_json(rescue_work_packages)
+
+        if missing_out:
+            _write_json_atomic(missing_out, result)
+
+        close_db_connection()
+        db_open = False
+    finally:
+        if db_open:
+            close_db_connection()
+
+    if merged_results:
+        _, sent_alert_batches = _dispatch_consolidated_alerts(
+            ram_results=merged_results,
+            dest_meta_map=merged_dest_meta,
+            slot_meta_by_id=merged_slot_meta,
+            stale_slot_ids=stale_slot_ids,
+        )
+        if sent_alert_batches:
+            try:
+                record_alerts_batch(sent_alert_batches)
+            finally:
+                close_db_connection()
 
     output_path = github_output or os.environ.get("GITHUB_OUTPUT", "")
     if output_path:
@@ -1532,13 +1885,6 @@ def audit_missing_slots(
                     f"rescue_matrix={matrix_json}\n",
                 ]
             )
-
-    if missing_out:
-        out_dir = os.path.dirname(os.path.abspath(missing_out))
-        if out_dir:
-            os.makedirs(out_dir, exist_ok=True)
-        with open(missing_out, "w", encoding="utf-8") as fh:
-            json.dump(result, fh, separators=(",", ":"))
 
     logger.info(
         "[RESCUE_AUDIT] missing_count=%d rescue_shards=%d planned=%d",
@@ -1692,6 +2038,24 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
         default="",
         help="Optional JSON output path for shard diagnostics summary",
     )
+    parser.add_argument(
+        "--work-package-file",
+        type=str,
+        default="",
+        help="Optional JSON path (plan_manifest.json or missing_slots.json) containing pre-fetched work packages",
+    )
+    parser.add_argument(
+        "--results-out",
+        type=str,
+        default="",
+        help="Optional JSON output path to write shard results locally without connecting to Neon DB",
+    )
+    parser.add_argument(
+        "--results-dir",
+        type=str,
+        default="",
+        help="Optional directory of shard results JSON files to flush and alert centrally in --audit-missing",
+    )
     return parser.parse_args(argv)
 
 
@@ -1721,6 +2085,7 @@ def main(argv: Optional[list[str]] = None) -> int:
             max_slots_per_rescue_shard=args.max_slots_per_rescue_shard,
             max_rescue_shards=args.max_rescue_shards,
             github_output=args.github_output,
+            results_dir=args.results_dir or None,
         )
         if args.fail_if_missing and audit_res["missing_count"] > 0:
             return 1
@@ -1759,6 +2124,35 @@ def main(argv: Optional[list[str]] = None) -> int:
             )
             return 0
 
+    work_package_override: Optional[dict[str, Any]] = None
+    if args.work_package_file:
+        with open(args.work_package_file, "r", encoding="utf-8") as fh:
+            wp_container = json.load(fh)
+        if batch_started_at_override is None:
+            raw_wp_ts = wp_container.get("plan_started_at")
+            if isinstance(raw_wp_ts, str) and raw_wp_ts.strip():
+                try:
+                    batch_started_at_override = _parse_iso_datetime(raw_wp_ts)
+                except (ValueError, TypeError):
+                    pass
+        if args.rescue_shard_index >= 0 and isinstance(wp_container.get("rescue_work_packages"), dict):
+            raw_pkg = wp_container["rescue_work_packages"].get(str(args.rescue_shard_index))
+            if isinstance(raw_pkg, dict):
+                work_package_override = _deserialize_work_package(raw_pkg)
+        elif isinstance(wp_container.get("shard_work_packages"), dict):
+            raw_pkg = wp_container["shard_work_packages"].get(str(args.shard_index))
+            if isinstance(raw_pkg, dict):
+                work_package_override = _deserialize_work_package(raw_pkg)
+        if work_package_override is None:
+            logger.warning(
+                "[ZERO_DB] Work package key missing in %s (shard=%d, rescue_shard=%d); falling back to Neon DB.",
+                args.work_package_file,
+                args.shard_index,
+                args.rescue_shard_index,
+            )
+
+    results_out_path = str(args.results_out or "").strip() or None
+
     diagnostics_out = str(args.diagnostics_out or "").strip()
     collector: Optional[_DiagnosticLogCollector] = None
     root_fp_logger = logging.getLogger("flightpulse")
@@ -1788,6 +2182,8 @@ def main(argv: Optional[list[str]] = None) -> int:
             dry_run=args.dry_run,
             soft_budget_seconds=args.soft_budget_seconds,
             batch_started_at_override=batch_started_at_override,
+            work_package_override=work_package_override,
+            results_out_path=results_out_path,
         )
     except Exception as exc:
         unhandled_exception = sanitize_log_text(f"{type(exc).__name__}: {exc}")
