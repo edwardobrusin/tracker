@@ -1163,6 +1163,8 @@ def run_sharded_dispatcher(
                         flush_stats["failed_touched"],
                     )
 
+                close_db_connection()
+
                 results_by_dest: dict[int, list[dict[str, Any]]] = collections.OrderedDict()
                 for item in ram_results:
                     if int(item["date_slot_id"]) in stale_slot_ids:
@@ -1696,7 +1698,7 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
 def main(argv: Optional[list[str]] = None) -> int:
     args = parse_args(argv)
     if args.init_db_only:
-        init_db()
+        init_db(force=True)
         close_db_connection()
         return 0
     if args.plan_shards:

@@ -55,6 +55,7 @@ from src.config import (
     MAX_SLOTS_PER_DESTINATION,
     MAX_SLOTS_PER_RUN,
     MAX_TOTAL_SLOTS,
+    _get_setting,
     get_flight_window_status,
     parse_gl_pool,
 )
@@ -66,7 +67,15 @@ from src.tfs_builder import (
 
 logger = logging.getLogger("flightpulse.db")
 
+SCHEMA_VERSION: str = "5.1"
+
 SCHEMA_SQL = """
+CREATE TABLE IF NOT EXISTS schema_meta (
+    key VARCHAR(64) PRIMARY KEY,
+    value TEXT NOT NULL,
+    updated_at TIMESTAMPTZ DEFAULT NOW()
+);
+
 CREATE TABLE IF NOT EXISTS destinations (
     id SERIAL PRIMARY KEY,
     name TEXT NOT NULL,
@@ -269,7 +278,7 @@ def _to_float(val: Any) -> Optional[float]:
         return None
 
 
-_CACHE_TTL_SECONDS: float = 30.0
+_CACHE_TTL_SECONDS: float = float(_get_setting("DB_READ_CACHE_TTL_SECONDS", "180.0"))
 _IDLE_RECONNECT_SECONDS: float = 45.0
 _READ_CACHE: dict[tuple[Any, ...], tuple[float, Any]] = {}
 _CACHE_LOCK = threading.RLock()
@@ -562,9 +571,9 @@ def is_db_connected() -> bool:
 
 def init_db(force: bool = False) -> None:
     """
-    Auto-initialize the 4 tables, execute idempotent v5.0 schema migrations
+    Auto-initialize the schema tables, execute idempotent migrations
     under a PostgreSQL transactional advisory lock (`pg_advisory_xact_lock(742918341)`),
-    and verify indexes in Neon PostgreSQL once per process.
+    and use a versioned `schema_meta` fast-path to skip DDL when already current.
     """
     global _db_initialized
     if _db_initialized and not force:
@@ -573,10 +582,36 @@ def init_db(force: bool = False) -> None:
         if _db_initialized and not force:
             return
         with get_connection() as conn:
+            if not force:
+                try:
+                    with conn.cursor() as cur:
+                        cur.execute("SELECT value FROM schema_meta WHERE key = 'schema_version'")
+                        row = cur.fetchone()
+                    current_version: Optional[str] = None
+                    if row is not None:
+                        if isinstance(row, Mapping):
+                            raw_val = row.get("value")
+                        else:
+                            raw_val = row[0]
+                        current_version = str(raw_val) if raw_val is not None else None
+                    if current_version == SCHEMA_VERSION:
+                        _db_initialized = True
+                        return
+                except Exception:
+                    conn.rollback()
             with conn.cursor() as cur:
                 cur.execute("SELECT pg_advisory_xact_lock(742918341);")
                 cur.execute(cast(LiteralString, SCHEMA_SQL))
                 cur.execute(cast(LiteralString, MIGRATION_SQL))
+                cur.execute(
+                    """
+                    INSERT INTO schema_meta (key, value, updated_at)
+                    VALUES ('schema_version', %s, NOW())
+                    ON CONFLICT (key) DO UPDATE
+                    SET value = EXCLUDED.value, updated_at = NOW();
+                    """,
+                    (SCHEMA_VERSION,),
+                )
             conn.commit()
         _db_initialized = True
         logger.info("Database schema initialized and migrated for FlightPulse Matrix v5.0.")

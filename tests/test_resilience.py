@@ -1754,6 +1754,255 @@ def test_consolidate_diagnostics_preserves_control_events_under_error_flood(tmp_
     assert "[CIRCUIT_BREAKER]" in control_section
 
 
+def test_init_db_fast_path_skips_ddl_and_advisory_lock_when_version_matches() -> None:
+    import src.db as db_mod
+
+    executed: list[tuple[str, Any]] = []
+
+    class _FakeCursor:
+        def __enter__(self) -> "_FakeCursor":
+            return self
+
+        def __exit__(self, *_args: Any) -> bool:
+            return False
+
+        def execute(self, sql: str, params: Any = None) -> None:
+            executed.append((str(sql), params))
+
+        def fetchone(self) -> dict[str, str]:
+            return {"value": db_mod.SCHEMA_VERSION}
+
+    class _FakeConn:
+        def __init__(self) -> None:
+            self.committed = False
+            self.rolled_back = False
+
+        def __enter__(self) -> "_FakeConn":
+            return self
+
+        def __exit__(self, *_args: Any) -> bool:
+            return False
+
+        def cursor(self) -> _FakeCursor:
+            return _FakeCursor()
+
+        def commit(self) -> None:
+            self.committed = True
+
+        def rollback(self) -> None:
+            self.rolled_back = True
+
+    fake_conn = _FakeConn()
+    prev_initialized = db_mod._db_initialized
+    db_mod._db_initialized = False
+    try:
+        with patch.object(db_mod, "get_connection", return_value=fake_conn):
+            db_mod.init_db()
+        assert db_mod._db_initialized is True
+    finally:
+        db_mod._db_initialized = prev_initialized
+
+    assert len(executed) == 1
+    assert "schema_meta" in executed[0][0]
+    assert "pg_advisory_xact_lock" not in executed[0][0]
+    assert fake_conn.committed is False
+    assert fake_conn.rolled_back is False
+
+
+def test_init_db_runs_full_migration_when_meta_missing_or_forced() -> None:
+    import src.db as db_mod
+
+    def _run_case(*, fail_select: bool, force: bool, start_initialized: bool) -> tuple[list[tuple[str, Any]], int, int]:
+        executed: list[tuple[str, Any]] = []
+        state = {"commits": 0, "rollbacks": 0}
+
+        class _FakeCursor:
+            def __enter__(self) -> "_FakeCursor":
+                return self
+
+            def __exit__(self, *_args: Any) -> bool:
+                return False
+
+            def execute(self, sql: str, params: Any = None) -> None:
+                text = str(sql)
+                if fail_select and "SELECT value FROM schema_meta" in text:
+                    raise RuntimeError('relation "schema_meta" does not exist')
+                executed.append((text, params))
+
+            def fetchone(self) -> dict[str, str]:
+                return {"value": db_mod.SCHEMA_VERSION}
+
+        class _FakeConn:
+            def __enter__(self) -> "_FakeConn":
+                return self
+
+            def __exit__(self, *_args: Any) -> bool:
+                return False
+
+            def cursor(self) -> _FakeCursor:
+                return _FakeCursor()
+
+            def commit(self) -> None:
+                state["commits"] += 1
+
+            def rollback(self) -> None:
+                state["rollbacks"] += 1
+
+        prev_initialized = db_mod._db_initialized
+        db_mod._db_initialized = start_initialized
+        try:
+            with patch.object(db_mod, "get_connection", return_value=_FakeConn()):
+                db_mod.init_db(force=force)
+            assert db_mod._db_initialized is True
+        finally:
+            db_mod._db_initialized = prev_initialized
+
+        return executed, state["commits"], state["rollbacks"]
+
+    executed_missing, commits_missing, rollbacks_missing = _run_case(
+        fail_select=True,
+        force=False,
+        start_initialized=False,
+    )
+    sql_missing = "\n".join(s for s, _ in executed_missing)
+    assert rollbacks_missing == 1
+    assert commits_missing == 1
+    assert "pg_advisory_xact_lock" in sql_missing
+    assert db_mod.SCHEMA_SQL in sql_missing
+    assert db_mod.MIGRATION_SQL in sql_missing
+    upsert_params_missing = [p for s, p in executed_missing if "INSERT INTO schema_meta" in s]
+    assert upsert_params_missing == [(db_mod.SCHEMA_VERSION,)]
+
+    executed_forced, commits_forced, rollbacks_forced = _run_case(
+        fail_select=False,
+        force=True,
+        start_initialized=True,
+    )
+    sql_forced = "\n".join(s for s, _ in executed_forced)
+    assert rollbacks_forced == 0
+    assert commits_forced == 1
+    assert "SELECT value FROM schema_meta" not in sql_forced
+    assert "pg_advisory_xact_lock" in sql_forced
+    assert db_mod.SCHEMA_SQL in sql_forced
+    assert db_mod.MIGRATION_SQL in sql_forced
+    upsert_params_forced = [p for s, p in executed_forced if "INSERT INTO schema_meta" in s]
+    assert upsert_params_forced == [(db_mod.SCHEMA_VERSION,)]
+
+
+def test_runner_phase3_closes_db_before_telegram_dispatch() -> None:
+    events: list[str] = []
+    dest = {
+        "id": 1,
+        "name": "Madrid",
+        "origin": "MEX",
+        "destination": "MAD",
+        "trip_type": "round-trip",
+        "currency": "MXN",
+        "gl": "MX",
+        "gl_pool": "MX",
+        "hl": "es",
+        "target_price": 20000.0,
+        "check_interval_minutes": 60,
+        "filter_config": {},
+        "is_active": True,
+    }
+    slot = {
+        "id": 101,
+        "destination_id": 1,
+        "destination_name": "Madrid",
+        "label": "S1",
+        "outbound_date": "2026-07-01",
+        "return_date": "2026-07-10",
+        "google_flights_url": "https://www.google.com/travel/flights?test=1",
+        "target_price": 20000.0,
+        "currency": "MXN",
+        "gl": "MX",
+        "gl_pool": "MX",
+        "hl": "es",
+        "filter_config": {},
+        "is_active": True,
+        "window_info": {"days_until_outbound": 60, "window_status": "open"},
+    }
+    pkg = {
+        "shard_index": 0,
+        "total_shards": 1,
+        "all_active_destinations": [dest],
+        "assigned_destinations": [dest],
+        "due_slots": [slot],
+    }
+
+    class _DummySession:
+        def __init__(self, **_kwargs: Any) -> None:
+            self._last_diag = {}
+
+        def start(self) -> None:
+            return None
+
+        def close(self) -> None:
+            return None
+
+    def _fake_flush(*, ram_results: Any, batch_started_at: Any, failed_slot_ids: Any = None) -> dict[str, Any]:
+        events.append("flush")
+        return {
+            "snapshots_inserted": len(ram_results),
+            "slots_updated": len(ram_results),
+            "failed_touched": len(failed_slot_ids or []),
+            "skipped_stale": 0,
+            "stale_slot_ids": [],
+        }
+
+    def _fake_close_db() -> None:
+        events.append("close_db")
+
+    def _fake_telegram(_msg: str) -> tuple[bool, str]:
+        events.append("telegram")
+        return True, "ok"
+
+    def _fake_record_alerts(_batches: Any) -> None:
+        events.append("record_alerts")
+
+    with (
+        patch.object(runner_mod, "init_db"),
+        patch.object(runner_mod, "close_db_connection", side_effect=_fake_close_db),
+        patch.object(runner_mod, "fetch_shard_due_work_package", return_value=pkg),
+        patch.object(runner_mod, "get_proxy_pool", return_value=[None]),
+        patch.object(runner_mod, "PooledPatchrightSession", _DummySession),
+        patch.object(runner_mod, "scrape_date_slot_multi_gl", return_value=_make_offer(15000.0, "MX")),
+        patch.object(runner_mod, "flush_shard_results_batch", side_effect=_fake_flush),
+        patch.object(
+            runner_mod,
+            "evaluate_slot_alert_triggers",
+            return_value={
+                "date_slot_id": 101,
+                "destination_id": 1,
+                "label": "S1",
+                "trigger_type": "TARGET_PRICE",
+                "cheapest_price": 15000.0,
+            },
+        ),
+        patch.object(runner_mod, "format_consolidated_destination_digest", return_value="<b>Alert</b>"),
+        patch.object(runner_mod, "send_telegram_message", side_effect=_fake_telegram),
+        patch.object(runner_mod, "record_alerts_batch", side_effect=_fake_record_alerts),
+        patch.object(runner_mod, "_is_slot_future_release", return_value=False),
+        patch.object(runner_mod.time, "sleep"),
+    ):
+        summary = run_sharded_dispatcher(max_slots=5, force_all=True, soft_budget_seconds=120)
+
+    assert summary["scraped_ok"] == 1
+    assert summary["alerts_sent"] == 1
+    assert "flush" in events
+    assert "close_db" in events
+    assert "telegram" in events
+    assert "record_alerts" in events
+    flush_idx = events.index("flush")
+    close_after_flush_idx = events.index("close_db", flush_idx + 1)
+    telegram_idx = events.index("telegram")
+    record_idx = events.index("record_alerts")
+    assert flush_idx < close_after_flush_idx < telegram_idx < record_idx
+    assert events[-1] == "close_db"
+
+
+
 
 
 
