@@ -25,11 +25,10 @@
 - **Corredores `N:M` y Protobuf `?tfs=` (`src/tfs_builder.py`):** Genera URLs deterministas de Google Flights para múltiples aeropuertos de origen y destino (p. ej. `MEX, NLU ➔ NRT, HND`), con expansión automática de códigos metropolitanos (`METRO_IATA_EXPANSION_MAP`, p. ej. `TYO ➔ NRT, HND`), tipo de viaje, cabina, pasajeros, escalas máximas, aerolíneas permitidas, equipaje de mano y ventanas horarias de salida/llegada.
 - **Competencia Multi-GL en RAM (`src/scraper.py`):** Cada `date_slot` compite a través de su `gl_pool` (por defecto `MX, IT, DE`) reutilizando una sola sesión de Chrome con Patchright (preservando cookies de sesión de Google entre destinos en `reset_for_new_destination()` para evitar cookie-jar frío). Conserva únicamente la oferta con menor `effective_price = cheapest_tab_price or best_tab_price` (los empates respetan el orden del pool, favoreciendo `MX` primero) y persiste `winning_gl`, `last_winning_gl` y `all_time_low_gl`.
 - **Extracción Directa Dual-Tab (`src/scraper.py`, `src/ds1_parser.py`):** Navega directamente a la vista `Más baratos` (`tfu=EgoIABAAGAAgAigB`), espera determinísticamente a que los 3 indicadores visuales de carga lleguen a `0` (+ lectura confirmatoria a los `500 ms`), incorpora salida temprana por estabilidad de precios (`PriceStabilityTracker`: `direct_cheapest_stable_early`), aborto rápido de cascarones vacíos (`direct_cheapest_aborted_empty_shell` a los `>= 20.0s`) y corte fail-fast ante `HARD_BLOCK_REASONS` (con reciclaje de contexto in-place y omisión de Tier 3 en `direct`). Bloquea recursos pesados (`image`, `media`, `font`) y telemetría, y consolida ofertas entre DOM seccionado (`Top` = Mejores, `Other` = Más baratos), RPC XHR `GetShoppingResults` y JSON SSR `AF_initDataCallback(ds:1)`, con fallback HTTP SSR (`curl_cffi`, `primp` y `fast-flights`).
-- **Inteligencia de Ventana de 330 Días (`src/config.py`, `src/db.py`):** Evalúa `max(outbound_date, return_date)` respecto a `GOOGLE_FLIGHTS_MAX_ADVANCE_DAYS` (`330` días). Las fechas futuras quedan en estado `FUTURE_RELEASE` (no se scrapean ni generan alertas hasta entrar en ventana activa).
-- **Patrón RAM-Buffer + `[NEON_SLEEP]` (`src/runner.py`, `src/db.py`):**
-  - **Fase 1:** Lee slots vencidos + baselines históricos bajo advisory lock y cierra la conexión DB (`close_db_connection()`).
-  - **Fase 2:** Scrapea 100% en RAM (0 consultas SQL; permite que Neon compute duerma).
-  - **Fase 3:** Reconecta una sola vez, hace flush atómico de `price_snapshots` y `date_slots`, evalúa triggers y envía digests de Telegram.
+- **Inteligencia de Ventana de 329 Días (`src/config.py`, `src/db.py`):** Evalúa `max(outbound_date, return_date)` respecto a `GOOGLE_FLIGHTS_MAX_ADVANCE_DAYS` (`329` días por defecto, parametrizado dinámicamente en `src/db.py` sin `'330 days'` hardcodeado). Las fechas futuras quedan en estado `FUTURE_RELEASE` (no se scrapean ni generan alertas hasta entrar en ventana activa).
+- **Patrón Zero-DB Worker Shards + `[NEON_SLEEP]` (`src/runner.py`, `src/db.py`, `.github/workflows/flight_tracker.yml`):**
+  - En CI (`flight_tracker.yml`), `plan-shards` genera paquetes de trabajo (`--work-package-file`), los workers `scan-flight-matrix` y `rescue-missing` corren **100% sin `DATABASE_URL` ni credenciales de Telegram** emitiendo `--results-out`, y los jobs ligeros `audit-missing` / `verify-complete` ejecutan el flush atómico (`--results-dir`) y las alertas centralizadas **cerrando Neon antes de llamar a Telegram**.
+  - En ejecución local standalone (sin `--work-package-file` / `--results-out`), conserva el flujo de 3 fases en RAM: **Fase 1** lee slots vencidos y cierra la conexión DB (`close_db_connection()`), **Fase 2** scrapea 100% en RAM (0 consultas SQL), **Fase 3** reconecta, hace flush atómico, cierra Neon y envía digests de Telegram.
 - **Red de 3 Niveles con Redacción de Secretos (`src/config.py`, `src/runner.py`):** El código soporta prioridad estricta **Nivel 1: Cloudflare WARP (`SOCKS5_PROXY`) ➔ Nivel 2: Directo (`None`) ➔ Nivel 3 opcional: `PROXY_LIST` (intercalado por cuenta)**, con `ProxyCircuitBreaker` y sanitización obligatoria de credenciales/IPs en logs (`redact_proxy_for_log`, `sanitize_log_text`). En producción en GitHub Actions, `PROXY_LIST` fue retirado del workflow y los runners operan exclusivamente con canales gratuitos `[WARP (Tier 1), Direct (Tier 2)]`.
 - **Alertas Telegram de Alta Señal (`src/alerts.py`):** Evalúa únicamente **Meta** (`TARGET_BREACH`) y **Bajo Histórico** (`ALL_TIME_LOW`, caída `>= 2%`) sin cooldowns artificiales, enviando **1 mensaje HTML compacto por destino** con enlaces `[Reservar]` apuntando al `winning_gl`.
 - **Control Center (`app.py`):** Interfaz Streamlit protegida por contraseña (`APP_PASSWORD`) con 3 pestañas: matriz comparativa y gráficos Plotly, constructor de destinos/fechas (Calendario, Pegar fechas, Generador automático, Pegar URLs) y escáner en vivo/diagnóstico de proxies/probador de Telegram.
@@ -59,16 +58,16 @@
 │   └── ui-ux-pro-max/
 ├── src/
 │   ├── __init__.py                     # Metadatos del paquete
-│   ├── config.py                       # Carga de env/secrets, constantes, ventana 330d, pool de proxies y redacción
-│   ├── db.py                           # Esquema Neon PostgreSQL, pool thread-local, caché 30s, sharding y batch flush
+│   ├── config.py                       # Carga de env/secrets, constantes, ventana 329d, pool de proxies y redacción
+│   ├── db.py                           # Esquema Neon PostgreSQL (schema_meta v5.1), pool thread-local, caché 180s, sharding y batch flush
 │   ├── tfs_builder.py                  # Codificador/decodificador Protobuf ?tfs= N:M, FilterProfile y generador de matriz
 │   ├── ds1_parser.py                   # Parser ds:1 SSR, RPC GetShoppingResults, tarjetas DOM/ARIA y escudo de divisa
 │   ├── scraper.py                      # Sesión Patchright pooled, espera determinística, fallbacks HTTP y Multi-GL
-│   ├── alerts.py                       # Evaluador TARGET_BREACH / ALL_TIME_LOW y formateador HTML consolidado Telegram
-│   └── runner.py                       # CLI y orquestador de 3 fases en RAM con ProxyCircuitBreaker y señales
+│   ├── alerts.py                       # Evaluador TARGET_BREACH / ALL_TIME_LOW, formateador HTML y fallback urllib Telegram
+│   └── runner.py                       # CLI y orquestador Zero-DB Worker Shards / 3 fases en RAM con ProxyCircuitBreaker y señales
 ├── tests/
 │   ├── test_dashboard_performance.py   # Suite de benchmarks/integración (bench_1–bench_43) DB/UI/Scraper
-│   └── test_resilience.py              # Suite unitaria de resiliencia (20 tests: WARP, CB, diagnóstico, CI y rescate)
+│   └── test_resilience.py              # Suite unitaria de resiliencia (35 tests: WARP, CB, Zero-DB shards, init_db fast-path, diagnóstico, CI y rescate)
 ├── pytest.ini                          # Configuración de pytest (testpaths=tests, norecursedirs=skills tmp scratch .git)
 ├── tmp/                                # Artefactos temporales locales (ignorado por Git; ej. benchmark_ab.csv)
 ├── scratch/                            # Notas/archivos temporales locales (ignorado por Git)
@@ -97,27 +96,28 @@
 ┌──────────────────────────────────────────────────────────────────────────────┐
 │               NEON SERVERLESS POSTGRESQL (src/db.py, psycopg v3)             │
 │  destinations (≤50) ──► date_slots (≤500) ──► price_snapshots & alert_logs   │
-│  • Conexión thread-local persistente + caché de lectura 30s + retry Neon     │
+│  • Conexión thread-local persistente + caché de lectura 180s + retry Neon    │
 └──────────────────────────────────────┬───────────────────────────────────────┘
                                        │
                                        ▼
 ┌──────────────────────────────────────────────────────────────────────────────┐
 │       DISPATCHER SHARDED EN 3 FASES (cron-job.org ➔ GHA ➔ src/runner.py)     │
 │                                                                              │
-│  FASE 1 — Lectura única (~1s):                                               │
-│    init_db() [advisory lock 742918341] ➔ fetch_shard_due_work_package()      │
+│  FASE 1 — Lectura única (~1s, o vía --work-package-file en Zero-DB CI):      │
+│    init_db() [fast-path schema_meta v5.1] ➔ fetch_shard_due_work_package()   │
 │    ➔ close_db_connection()  [NEON_SLEEP: 0 conexiones durante el scraping]   │
 │                                                                              │
-│  FASE 2 — Scraping 100% en RAM (0 llamadas SQL):                             │
-│    Por cada destino del shard y cada date_slot en ventana (≤330d):           │
+│  FASE 2 — Scraping 100% en RAM (0 llamadas SQL, sin DB ni Telegram en CI):   │
+│    Por cada destino del shard y cada date_slot en ventana (≤329d):           │
 │    scrape_date_slot_multi_gl() sobre gl_pool (MX, IT, DE)                    │
 │    Red: Tier 1 WARP ➔ Tier 2 Direct (➔ Tier 3 PROXY_LIST opcional local)     │
-│    SIGTERM/SIGINT (flag suave) + soft_budget_seconds ➔ flush en finally      │
+│    SIGTERM/SIGINT (flag suave) + soft_budget_seconds ➔ --results-out / flush │
 │                                                                              │
-│  FASE 3 — Flush atómico + Alertas (~2s):                                     │
+│  FASE 3 — Flush atómico + Alertas (~2s, centralizado en --results-dir en CI):│
 │    flush_shard_results_batch() ➔ evaluate_slot_alert_triggers()              │
+│    ➔ close_db_connection() [antes de Telegram]                               │
 │    ➔ format_consolidated_destination_digest() ➔ send_telegram_message()      │
-│    ➔ record_alerts_batch() ➔ close_db_connection()                           │
+│    ➔ record_alerts_batch() (si hubo envíos exitosos)                         │
 └──────────────────────────────────────────────────────────────────────────────┘
 ```
 
@@ -125,13 +125,13 @@
 - **Peso estático por destino (`estimate_destination_shard_weight`):** Cada destino activo con slots en ventana recibe un peso determinista `round(slots * gl_count * corridor_multiplier, 2)`, donde `corridor_multiplier = 1.0 + min(0.30, 0.02 * max(0, origin_count * destination_count - 4))` (independiente de `last_checked_at` o tiempos de ejecución en caliente).
 - **Planificación dinámica (`--plan-shards`, `compute_dynamic_shard_plan`):** Suma el peso de los destinos con slots vencidos y calcula `total_shards = min(max_shards, active_dests, ceil(total_weight / target_weight))` (en CI: `--target-weight 110 --max-shards 12`; retorna `0` si no hay slots vencidos, o respeta `--total-shards-override` cuando es `> 0`). Este cálculo alimenta el pipeline de 5 jobs en GitHub Actions: `plan-shards` ➔ `scan-flight-matrix` ➔ `audit-missing` ➔ `rescue-missing` ➔ `verify-complete`.
 - **Bin-packing ponderado (`partition_destinations_into_shards` / `assign_destinations_to_shard`):** Ordena los destinos activos por `(-weight, -active_slot_count, destination_id)` y asigna cada uno al shard con menor carga acumulada (desempate por menor `shard_index`). Esto garantiza que los `total_shards` planificados procesen subconjuntos **100% disjuntos** de destinos y nunca compitan por el mismo destino ni dupliquen alertas de Telegram.
-- **Criterio de slot vencido (`due`):** `is_active = TRUE` (slot y destino), `outbound_date` entre `CURRENT_DATE` y `CURRENT_DATE + 330 days`, `return_date` (si existe) `<= CURRENT_DATE + 330 days`, y `last_checked_at IS NULL` o `last_checked_at <= NOW() - (GREATEST(0, check_interval_minutes - DUE_GRACE_MINUTES) * INTERVAL '1 minute')` (por defecto `60 - 5 = 55 min`).
+- **Criterio de slot vencido (`due`):** `is_active = TRUE` (slot y destino), `outbound_date` entre `CURRENT_DATE` y `CURRENT_DATE + GOOGLE_FLIGHTS_MAX_ADVANCE_DAYS` (default `329` días, parametrizado dinámicamente en SQL sin `'330 days'` hardcodeado), `return_date` (si existe) `<= CURRENT_DATE + GOOGLE_FLIGHTS_MAX_ADVANCE_DAYS`, y `last_checked_at IS NULL` o `last_checked_at <= NOW() - (GREATEST(0, check_interval_minutes - DUE_GRACE_MINUTES) * INTERVAL '1 minute')` (por defecto `60 - 5 = 55 min`).
 
 ---
 
 ## 4. Modelo de Datos en Neon PostgreSQL (`src/db.py`)
 
-El esquema consta de **4 tablas** auto-creadas y migradas de forma idempotente en `init_db()` bajo el advisory lock transaccional `pg_advisory_xact_lock(742918341)`:
+El esquema consta de **4 tablas de dominio** más la tabla de control de versión `schema_meta` (`SCHEMA_VERSION = "5.1"`). `init_db()` aplica un **fast-path sin advisory lock ni DDL** cuando `schema_meta.version == SCHEMA_VERSION`; `--init-db-only` invoca `init_db(force=True)` para ejecutar siempre la creación/migración idempotente bajo `pg_advisory_xact_lock(742918341)`:
 
 ### 1. `destinations`
 Representa un corredor aéreo monitoreado (`N:M`) y su perfil de búsqueda.
@@ -175,7 +175,7 @@ Bitácora de alertas despachadas a Telegram.
 - `fetch_shard_due_work_package(shard_index, total_shards, force_all, max_slots, due_grace_minutes, destination_id=None, slot_id=None, slot_ids=None)`: lectura única de Fase 1 (envuelta en `_execute_with_neon_retry`). Si se especifica `slot_ids` (usado por `rescue-missing` vía `--slot-ids-file`), `slot_id` o `destination_id`, omite el particionado `assign_destinations_to_shard` y selecciona directamente los slots activos objetivo dentro de la ventana `<= 330` días junto con sus baselines históricos (`historical_min_price`, `prev_effective_price`, `last_alerted_price`, `last_atl_alerted_price`).
 - `fetch_missing_slots_since(planned_slot_ids, since_ts)` y `fetch_missing_slot_ids_since(planned_slot_ids, since_ts)`: devuelven los pares `(date_slots.id, date_slots.destination_id)` o solo los `date_slots.id` activos (con destino padre activo, ordenados por `destination_id ASC, id ASC`) que no registran ningún snapshot en `price_snapshots` con `scraped_at >= since_ts - 60s` (margen defensivo de `-60s` por *clock skew* entre runners y Neon), protegidos por `_execute_with_neon_retry`.
 - `_ReusableConnectionContext`: mantiene una conexión `psycopg` thread-local reutilizable (`_IDLE_RECONNECT_SECONDS = 45.0` con keepalive `SELECT 1;`).
-- `_READ_CACHE`: caché en memoria de `30.0s` para `list_destinations`, `list_date_slots`, `get_snapshots_for_destination`, `get_recent_alert_logs` y `get_dashboard_summary`. Se invalida automáticamente (`clear_db_cache()`) en toda escritura.
+- `_READ_CACHE`: caché en memoria de `180.0s` (`DB_READ_CACHE_TTL_SECONDS`, default `180.0s`) para `list_destinations`, `list_date_slots`, `get_snapshots_for_destination`, `get_recent_alert_logs` y `get_dashboard_summary`. Se invalida automáticamente (`clear_db_cache()`) en toda escritura.
 - `get_snapshots_for_destination()` omite `raw_top_offers` por defecto (`include_raw_offers=False`) para reducir payload de lectura en el dashboard.
 
 ---
@@ -184,12 +184,12 @@ Bitácora de alertas despachadas a Telegram.
 
 ### `src/config.py`
 - **Resolución de configuración (`_get_setting`):** Lee primero `os.getenv(key)` (cargado con `python-dotenv` o parser fallback de `.env`) y luego `st.secrets` si `streamlit` está importado.
-- **Ventana de 330 días (`get_flight_window_status`):**
+- **Ventana de 329 días (`get_flight_window_status`):**
   - Toma `effective_d = max(out_d, ret_d)` si hay fecha de regreso.
   - Retorna `status`:
     - `EXPIRED`: `outbound_date < today`
-    - `FUTURE_RELEASE`: `(effective_d - today).days > 330` (calcula `release_date` y `days_until_release`)
-    - `ACTIVE_WINDOW`: dentro de `0..330` días (`is_searchable=True`)
+    - `FUTURE_RELEASE`: `(effective_d - today).days > GOOGLE_FLIGHTS_MAX_ADVANCE_DAYS` (default `329`; calcula `release_date` y `days_until_release`)
+    - `ACTIVE_WINDOW`: dentro de `0..329` días (`is_searchable=True`)
     - `UNKNOWN`: fecha faltante o inválida
 - **Pool y verificación de proxies (`get_proxy_pool`, `verify_proxy_tunnel`):**
   - Orden en código: `[SOCKS5_PROXY (si alcanzable), None (directo), ...PROXY_LIST intercalado]`. Cuando `PROXY_LIST` está vacío (como en GitHub Actions en producción), opera exclusivamente con `[WARP (Tier 1), Direct (Tier 2)]`.
@@ -243,7 +243,8 @@ Bitácora de alertas despachadas a Telegram.
   - Si falla el proxy en el navegador, intenta refrescar WARP in-place y luego cambia a conexión directa (`_switch_to_direct_in_place`); si el navegador no obtiene precios (y no hubo hard block en `direct`), cae a **Layer 3A** (`scrape_via_curl_cffi_ssr`) y luego a **Layer 3B** (`scrape_via_fast_flights_fallback`: `primp` `chrome_145` -> `fast-flights`).
   - `scrape_date_slot_multi_gl()` recorre todo el `gl_pool` (respetando `should_stop` entre mercados), espera `1.0..1.8s` entre mercados, descarta outliers anómalos `< 0.30 * mediana_otros` (protección anti-fuga de divisa cross-market) y elige el ganador por menor `(effective_price, pool_index)`.
 - **Resiliencia y Rotación WARP:**
-  - Rotación efectiva de IP por prefijo IPv6 `/32` (y `/24` en IPv4) vía `_warp_ip_bucket()`.
+  - Preservación de cookies `.google.com` tanto en `_try_refresh_warp_in_place` como en `try_recover_warp_from_direct` (salvo cuando la causa del fallo esté en `HARD_BLOCK_REASONS`).
+  - Rotación efectiva de IP por prefijo `/32` (`_warp_ip_bucket()`) con hasta **3 ciclos de rotación WARP** por prefijo `/32` antes de rendirse o cambiar de canal.
   - Retención endurecida (`_max_warp_reconnects = 6`, `_warp_reconnect_cooldown_s = 25.0`) y fallback automático `sudo -n warp-cli` con registro de `returncode`/`stderr` (`[WARP_CLI]`).
   - Rebote reversible `direct -> WARP` vía `try_recover_warp_from_direct()` (`_max_warp_bounce_backs = 2` por shard), reseteando `_warp_reconnect_attempts` al recuperar y restaurando `proxy_url = None` con limpieza de procesos si falla el relanzamiento. `PooledPatchrightSession` acepta `warp_proxy_url`, permitiendo `[WARP_BOUNCE_BACK]` incluso en shards que arrancaron en frío en `direct`.
 
@@ -255,15 +256,15 @@ Bitácora de alertas despachadas a Telegram.
      - Cruce desde arriba (`prev_effective_price > target_price`), **o**
      - Caída adicional `>= 3%` respecto a `last_alerted_price` (`effective_price <= last_alerted_price * 0.97`).
   2. `ALL_TIME_LOW` (**Bajo Histórico**): requiere `historical_min_price > 0` previo en BD y `effective_price < historical_min_price`, y además una caída `>= 2%` respecto a `reference_low = last_atl_alerted_price or historical_min_price` (`effective_price <= reference_low * 0.98`).
-- **Formato y Envío:** `format_consolidated_destination_digest()` ordena los slots disparados por precio ascendente y genera un único HTML (`parse_mode="HTML"`) por destino con enlace `[Reservar]` normalizado a `gl=winning_gl` y `tfu=CHEAPEST_TFU`. `send_telegram_message()` incluye fallback automático a texto plano si la API de Telegram rechaza el HTML.
+- **Formato y Envío:** `format_consolidated_destination_digest()` ordena los slots disparados por precio ascendente y genera un único HTML (`parse_mode="HTML"`) por destino con enlace `[Reservar]` normalizado a `gl=winning_gl` y `tfu=CHEAPEST_TFU`. `send_telegram_message()` incluye fallback automático a texto plano si la API de Telegram rechaza el HTML, y fallback stdlib `urllib.request` cuando `requests` no está instalado (ej. jobs ligeros con `requirements-lite.txt`).
 
 ### `src/runner.py`
 - **`ProxyCircuitBreaker`:** Deshabilita toda una cuenta de proxy (`exhausted_accounts`) si ocurre error HTTP `402`/`407`/cuota/auth o `3` fallos consecutivos de túnel/timeout.
 - **`[CIRCUIT_BREAKER]` por destino (`MAX_CONSECUTIVE_DEST_FAILURES = 3`), rebote `direct -> WARP` y `[WARM_RECOVERY]`:**
   - Cuando ya no quedan canales adicionales de escalamiento y un destino acumula `3` fallos consecutivos, dispara `[CIRCUIT_BREAKER]`: salta los slots restantes de ese destino (`circuit_skipped`, sin agregarlos a `ram_failed_slot_ids` para no sellar su `last_checked_at`). Si ocurre con sesión aún fría (`scraped_ok == 0` y `soft_budget_seconds > 0`), registra tanto los slots fallidos como los omitidos del destino en `cb_recovery_candidates`.
   - Tanto al dispararse `[CIRCUIT_BREAKER]` estando en `direct` como al acumular `3` fallos consecutivos de slots en `direct` (`consecutive_direct_slot_failures >= 3`), intenta `try_recover_warp_from_direct()` (hasta `2` rebotes por shard), reseteando los contadores de fallos consecutivos si recupera el túnel WARP.
-  - Al finalizar el recorrido principal de Fase 2, si la sesión ya calentó (`scraped_ok > 0`, `not interrupted` y `stop_reason() is None`), ejecuta hasta dos pases `[WARM_RECOVERY]`: (1) reintenta hasta `3` slots fallidos individuales (`failed_for_recovery`) cuando quedan `>= 180s` de presupuesto, y (2) reintenta `cb_recovery_candidates` cuando `soft_budget_seconds > 0` y quedan `>= 240s` (si un slot originalmente `was_circuit_skipped` vuelve a fallar, permanece en `circuit_skipped` sin contaminar `ram_failed_slot_ids`).
-- **Colector de diagnósticos (`_DiagnosticLogCollector`):** Cuando se pasa `--diagnostics-out`, adjunta un handler al logger `flightpulse` que captura hasta `120` eventos y contabiliza tags críticos (`warp_cli`, `warp_fail_diag`, `warp_refresh`, `warp_bounce_back`, `circuit_breaker`, `warm_recovery`, `neon_retry`, `hard_block`, `empty_shell` —incluyendo tanto `empty_shell` como `empty_dom`—, `currency_mismatch`, `all_3_layers_failed`, `errors` y `warnings`).
+  - Al finalizar el recorrido principal de Fase 2, si la sesión ya calentó (`scraped_ok > 0`, `not interrupted` y `stop_reason() is None`), ejecuta hasta dos pases `[WARM_RECOVERY]`: (1) reintenta hasta `3` slots fallidos individuales (`failed_for_recovery`) cuando quedan `>= 180s` de presupuesto, y (2) reintenta `cb_recovery_candidates` cuando `soft_budget_seconds > 0` y quedan `>= 240s` (si un slot originalmente `was_circuit_skipped` vuelve a fallar, permanece en `circuit_skipped` sin contaminar `ram_failed_slot_ids`). También intenta recuperación post-`[CIRCUIT_BREAKER]` tras `[WARP_BOUNCE_BACK]` exitoso.
+- **Colector de diagnósticos (`_DiagnosticLogCollector`) y `run_diagnostics.md`:** Cuando se pasa `--diagnostics-out`, adjunta un handler al logger `flightpulse` que captura hasta `120` eventos y contabiliza tags críticos (`warp_cli`, `warp_fail_diag`, `warp_refresh`, `warp_bounce_back`, `circuit_breaker`, `warm_recovery`, `neon_retry`, `hard_block`, `empty_shell` —incluyendo tanto `empty_shell` como `empty_dom`—, `currency_mismatch`, `all_3_layers_failed`, `errors` y `warnings`). `scripts/consolidate_diagnostics.py` separa el reporte en `Eventos de control y red` y `Errores de extraccion y otros`, y `_format_failure_reason` prioriza los campos `reason/via/gl/http/rpc`.
 - **Particionamiento atómico de rescate (`build_rescue_plan`):** Cuando recibe `slot_destination_map` (alimentado por `fetch_missing_slots_since`), agrupa los slots faltantes por `destination_id` y los reparte con bin-packing LPT (`max_rescue_shards`) para evitar dividir un mismo destino en 2 digests de Telegram.
 - **Persistencia `raw_top_offers`:** En Fase 3 guarda `list(scrape_res.raw_top_offers)` solo si `STORE_RAW_TOP_OFFERS=true`; en caso contrario persiste `[]` para minimizar escritura y egress en Neon.
 - **Señales cooperativas y presupuesto suave (`_signal_handler` + `soft_budget_seconds`):** En el hilo principal instala `_signal_handler` para `SIGTERM` y `SIGINT`, el cual activa el flag suave `shutdown_state["signal"]` (sin lanzar excepción asíncrona en medio de Playwright; `_GracefulShutdown` solo permanece como guarda defensiva de `except`). `stop_reason()` evalúa dicho flag junto a `soft_budget_seconds` (`2100s` por defecto en matriz principal, `1200s` en rescate, `0` desactiva) antes de cada destino, slot, mercado adicional en Multi-GL (`should_stop`) y pase `[WARM_RECOVERY]`, deteniendo limpiamente (`[GRACEFUL_STOP]`, `interrupted=True`), restaurando los handlers originales y ejecutando el flush parcial del buffer RAM en el bloque `finally` (Fase 3).
@@ -292,6 +293,9 @@ Bitácora de alertas despachadas a Telegram.
   - `--slot-ids-file PATH` (archivo `missing_slots.json` para despachar rescate focalizado y sellar `batch_started_at_override = plan_started_at`)
   - `--rescue-shard-index K` (índice base 0 del shard dentro de `--slot-ids-file`; default `-1` = todos los `missing_slot_ids`)
   - `--diagnostics-out PATH` (escribe un JSON estructurado de diagnóstico del shard con conteos de tags y eventos capturados por `_DiagnosticLogCollector`)
+  - `--work-package-file PATH` (carga el paquete de trabajo serializado para ejecución **Zero-DB Worker Shard** sin abrir conexión a PostgreSQL)
+  - `--results-out PATH` (exporta resultados scrapeados en JSON para flush posterior centralizado en `audit-missing`/`verify-complete`)
+  - `--results-dir DIR` (lee los artefactos `results-scan-*`/`results-rescue-*` descargados y ejecuta el flush atómico + alertas centralizadas cerrando Neon antes de Telegram)
 
 ### `app.py`
 - **Acceso:** Protegido por `APP_PASSWORD` vía `hmac.compare_digest`.
@@ -310,7 +314,7 @@ Bitácora de alertas despachadas a Telegram.
 - `scripts/consolidate_diagnostics.py`: Consolida los artefactos JSON por shard (`diag-scan-*` / `diag-rescue-*`), `plan_manifest.json` y los manifiestos de faltantes en un reporte único `run_diagnostics.md` y lo publica en `$GITHUB_STEP_SUMMARY`.
 - `scripts/simulate_alert_triggers.py`: Audita cotas MIN/MAX/Meta por destino en Neon y ejecuta simulaciones de `TARGET_BREACH`, `ALL_TIME_LOW` y supresión `-0.5%` restaurando exactamente `date_slots`, `destinations`, `price_snapshots` y `alert_logs` en `finally`.
 - `tests/test_dashboard_performance.py`: Suite de benchmarks/integración (`bench_1`–`bench_43`, incluyendo `bench_29` idempotente y `bench_9` desacoplado de `PROXY_LIST` local) que valida pooling DB, caché 30s, CRUD completo, `AppTest` de Streamlit, `ProxyCircuitBreaker`, triggers y HTML de alertas, redacción de proxies, consolidación de ofertas, espera directa de `CHEAPEST_TFU`, sharding dinámico y bin-packing ponderado, competencia Multi-GL, flujo de 3 fases `[NEON_SLEEP]`, retry Neon, escudo anti-divisa extranjera, parser bulk de fechas (`parse_bulk_date_lines`), diagnóstico WARP, bucket IPv6 y recuperación en caliente.
-- `tests/test_resilience.py`: Suite unitaria de 20 tests (sin red ni BD) que cubre retención/cooldown de WARP, rebote reversible `direct -> WARP` (incluso desde arranque en frío `direct`), fallback `sudo -n warp-cli`, `[WARM_RECOVERY]` de `[CIRCUIT_BREAKER]`, margen de *clock skew* en `fetch_missing_slot_ids_since`/`fetch_missing_slots_since`, partición LPT de rescate por `destination_id`, propagación de `batch_started_at_override`, `STORE_RAW_TOP_OFFERS`, `requirements-lite.txt`, consolidación de diagnósticos (`empty_shell`/`empty_dom` y tags críticos) y contrato del workflow de 5 jobs.
+- `tests/test_resilience.py`: Suite unitaria de 35 tests (sin red ni BD) que cubre retención/cooldown de WARP, rebote reversible `direct -> WARP` (incluso desde arranque en frío `direct`), preservación de cookies `.google.com`, rotación por prefijo `/32`, recuperación post-`[CIRCUIT_BREAKER]`, `init_db()` fast-path (`schema_meta`), `DB_READ_CACHE_TTL_SECONDS`, arquitectura **Zero-DB Worker Shards** (`--work-package-file`, `--results-out`, `--results-dir`), fallback `urllib.request` en Telegram, margen de *clock skew* en `fetch_missing_slot_ids_since`/`fetch_missing_slots_since`, partición LPT de rescate por `destination_id`, propagación de `batch_started_at_override`, `STORE_RAW_TOP_OFFERS`, `requirements-lite.txt`, consolidación de diagnósticos (`Eventos de control y red` / `Errores de extraccion y otros`, `_format_failure_reason`) y contrato del workflow de 5 jobs.
 
 ---
 
@@ -332,11 +336,11 @@ plan-shards ──► scan-flight-matrix (matrix dinámica, continue-on-error: t
                                               verify-complete (--fail-if-missing, gate final)
 ```
 
-  1. **`plan-shards`:** Calcula el plan dinámico por peso (`--target-weight 110 --max-shards 12`) y genera/sube el artefacto `plan_manifest.json` (`plan_started_at` + `planned_slot_ids`).
-  2. **`scan-flight-matrix`:** Ejecuta los shards en paralelo (`timeout-minutes: 45`, `continue-on-error: true`, presupuesto suave `2100s`) con `xvfb-run` y Cloudflare WARP (`socks5://127.0.0.1:40000`, fallback automático a conexión directa).
-  3. **`audit-missing`:** Audita contra `price_snapshots` qué `planned_slot_ids` activos no tienen snapshot desde `plan_started_at` (con margen defensivo `-60s` por *clock skew*); si `missing_count == 0`, omite los dos jobs siguientes y cierra en verde.
-  4. **`rescue-missing` (condicional, `continue-on-error: true`):** Particiona faltantes en bloques de hasta `10` slots (máx. `4` shards paralelos, `--force-all`, presupuesto `1200s`) y sella `date_slots.last_checked_at` con el `plan_started_at` original (`batch_started_at_override`) para evitar inanición en la corrida de la hora siguiente (`H+1`), manteniendo el `scraped_at` real en `price_snapshots`.
-  5. **`verify-complete` (condicional, gate final):** Re-audita con `--fail-if-missing`; cierra en verde si se logró 100% de cobertura o falla en rojo solo si queda algún slot sin precio.
+  1. **`plan-shards`:** Calcula el plan dinámico por peso (`--target-weight 110 --max-shards 12`), genera/sube `plan_manifest.json` (`plan_started_at` + `planned_slot_ids`) y los paquetes de trabajo por shard (`--work-package-file`).
+  2. **`scan-flight-matrix` (Zero-DB Worker Shards):** Ejecuta los shards en paralelo (`timeout-minutes: 45`, `continue-on-error: true`, presupuesto suave `2100s`) **sin `DATABASE_URL` ni credenciales de Telegram**, usando `xvfb-run` y Cloudflare WARP (`socks5://127.0.0.1:40000`, fallback automático a conexión directa). Sube los artefactos `results-scan-*` con `if: always()`.
+  3. **`audit-missing`:** Descarga los artefactos `results-scan-*`, ejecuta el **flush atómico + alertas centralizadas** (`--results-dir`, cerrando Neon antes de enviar Telegram con fallback `urllib.request`) y audita contra `price_snapshots` qué `planned_slot_ids` activos no tienen snapshot desde `plan_started_at` (con margen defensivo `-60s` por *clock skew*); si `missing_count == 0`, omite los dos jobs siguientes y cierra en verde.
+  4. **`rescue-missing` (condicional, `continue-on-error: true`, Zero-DB Worker Shards):** Particiona faltantes en bloques de hasta `10` slots (máx. `4` shards paralelos, `--force-all`, presupuesto `1200s`) **sin `DATABASE_URL` ni Telegram**, sella `date_slots.last_checked_at` con el `plan_started_at` original (`batch_started_at_override`) para evitar inanición en la corrida `H+1` y sube los artefactos `results-rescue-*` con `if: always()`.
+  5. **`verify-complete` (condicional, gate final):** Descarga `results-rescue-*`, ejecuta el flush atómico + alertas centralizadas (`--results-dir`, cerrando Neon antes de Telegram) y re-audita con `--fail-if-missing`; cierra en verde si se logró 100% de cobertura o falla en rojo solo si queda algún slot sin precio.
 
 - **Entorno de ejecución por shard (`scan-flight-matrix` y `rescue-missing`):**
   - Cachea binarios de navegador en `~/.cache/ms-playwright`.
@@ -366,7 +370,8 @@ plan-shards ──► scan-flight-matrix (matrix dinámica, continue-on-error: t
 | `MAX_SLOTS_PER_RUN` | No | `500` | Máximo de slots procesados por ejecución/shard. |
 | `DEFAULT_CHECK_INTERVAL_MINUTES` | No | `60` | Intervalo por defecto de re-escaneo por destino. |
 | `DUE_GRACE_MINUTES` | No | `5` | Ventana de gracia para evitar perder turnos por jitter del cron. |
-| `GOOGLE_FLIGHTS_MAX_ADVANCE_DAYS` | No | `330` | Horizonte máximo de publicación de Google Flights. |
+| `GOOGLE_FLIGHTS_MAX_ADVANCE_DAYS` | No | `329` | Horizonte máximo de publicación de Google Flights (parametrizado dinámicamente en `src/db.py`). |
+| `DB_READ_CACHE_TTL_SECONDS` | No | `180.0` | TTL en segundos del caché de lectura en memoria de `src/db.py`. |
 | `DEFAULT_CURRENCY` | No | `"MXN"` | Moneda por defecto para URLs y validación estricta. |
 | `DEFAULT_GL` | No | `"MX"` | País/POS por defecto cuando no hay pool explícito. |
 | `DEFAULT_HL` | No | `"es"` | Idioma por defecto para Google Flights. |
@@ -409,7 +414,7 @@ python -m src.runner --shard-index 0 --total-shards 4 --max-slots 500 --soft-bud
 streamlit run app.py
 
 # 8. Ejecutar tests unitarios aislados (pytest.ini excluye skills/, tmp/, scratch/)
-# Cubre tests/test_resilience.py (20 tests)
+# Cubre tests/test_resilience.py (35 tests)
 python -m pytest -q
 
 # 9. Ejecutar la suite completa de benchmarks/integración (bench_1–bench_43, inc. bench_29 idempotente)
